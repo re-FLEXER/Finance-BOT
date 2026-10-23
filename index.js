@@ -3,7 +3,6 @@ process.env.TZ = 'Europe/Kyiv';
 const express = require('express');
 const cron = require('node-cron');
 const crypto = require('crypto');
-const { Prisma } = require('@prisma/client');
 const { Telegraf, Markup } = require('telegraf');
 const { prisma, getStatsData } = require('./stats-engine');
 const { generateTextWithFallback, generateTextWithRetry, generateChatTextWithFallback } = require('./fallback-ai');
@@ -291,59 +290,6 @@ function matchesSecret(incomingSecret, expectedSecret) {
     const incoming = Buffer.from(incomingSecret);
     const expected = Buffer.from(expectedSecret);
     return incoming.length === expected.length && crypto.timingSafeEqual(incoming, expected);
-}
-
-const MONO_UAH_CURRENCY = 980;
-const MONO_CURRENCY_CACHE_TTL_MS = 5 * 60 * 1000;
-let monoCurrencyCache = { rates: null, fetchedAt: 0 };
-
-// ==========================================
-// 💱 ОТРИМАННЯ КУРСУ MONOBANK І КОНВЕРТАЦІЯ В ГРИВНІ
-// ==========================================
-/**
- * Отримує актуальний курс Monobank для перерахунку валюти рахунку в гривню.
- * @param {number} currencyCode — ISO 4217 числовий код валюти рахунку.
- * @returns {Promise<number>} Кількість гривень за одиницю валюти рахунку.
- */
-async function getMonobankUahRate(currencyCode) {
-    if (currencyCode === MONO_UAH_CURRENCY) return 1;
-    if (monoCurrencyCache.rates && Date.now() - monoCurrencyCache.fetchedAt < MONO_CURRENCY_CACHE_TTL_MS) {
-        return findMonobankUahRate(monoCurrencyCache.rates, currencyCode);
-    }
-
-    const response = await fetch('https://api.monobank.ua/bank/currency', {
-        signal: AbortSignal.timeout(5000)
-    });
-    if (!response.ok) throw new Error(`Monobank currency API returned HTTP ${response.status}`);
-    const rates = await response.json();
-    if (!Array.isArray(rates)) throw new Error('Monobank currency API returned an invalid payload');
-    monoCurrencyCache = { rates, fetchedAt: Date.now() };
-    return findMonobankUahRate(rates, currencyCode);
-}
-
-function findMonobankUahRate(rates, currencyCode) {
-    const direct = rates.find((rate) => rate.currencyCodeA === currencyCode && rate.currencyCodeB === MONO_UAH_CURRENCY);
-    const reverse = rates.find((rate) => rate.currencyCodeA === MONO_UAH_CURRENCY && rate.currencyCodeB === currencyCode);
-    const quote = direct || reverse;
-    if (!quote) throw new Error(`Monobank has no UAH exchange rate for currency ${currencyCode}`);
-
-    const crossRate = Number(quote.rateCross);
-    const fallbackRate = (Number(quote.rateBuy) + Number(quote.rateSell)) / 2;
-    const rate = Number.isFinite(crossRate) && crossRate > 0 ? crossRate : fallbackRate;
-    if (!Number.isFinite(rate) || rate <= 0) throw new Error(`Monobank returned an invalid exchange rate for currency ${currencyCode}`);
-    return reverse ? 1 / rate : rate;
-}
-
-function convertMinorUnitsToUah(amountMinor, rate) {
-    const converted = new Prisma.Decimal(amountMinor)
-        .div(100)
-        .mul(rate)
-        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
-    const convertedCents = converted.mul(100);
-    if (!convertedCents.isInteger() || convertedCents.abs().greaterThan(Number.MAX_SAFE_INTEGER)) {
-        throw new Error('Converted Monobank amount is outside the supported precision range');
-    }
-    return converted.toNumber();
 }
 
 // ==========================================
@@ -1688,9 +1634,9 @@ app.post('/monobank/:secret', async (req, res) => {
             return res.status(200).send('OK');
         }
 
-        const currencyRate = await getMonobankUahRate(item.currencyCode);
-        const amount = convertMinorUnitsToUah(amountMinor, currencyRate);
-        const commission = convertMinorUnitsToUah(commissionMinor, currencyRate);
+        // Monobank вже надсилає item.amount у копійках гривні (UAH), тому просто ділимо на 100
+        const amount = amountMinor / 100;
+        const commission = commissionMinor / 100;
 
         // Парні зарахування відкидаємо лише за позитивною сумою та словами в описі.
         const lowerDesc = description.toLowerCase();
@@ -1709,7 +1655,7 @@ app.post('/monobank/:secret', async (req, res) => {
         );
         if (isCashWithdrawal) {
             if (commissionMinor > amountMinor) return res.status(400).send('Invalid cash withdrawal commission');
-            const cleanAmount = convertMinorUnitsToUah(amountMinor - commissionMinor, currencyRate);
+            const cleanAmount = (amountMinor - commissionMinor) / 100;
             const batchId = crypto.randomUUID();
             const savedTx = await prisma.$transaction(async (tx) => {
                 const withdrawal = await tx.transaction.create({

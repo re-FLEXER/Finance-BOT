@@ -61,8 +61,10 @@ const intent = (obj) => mkAi((p) => (/класифікатор намірів/.t
   { const { handlers, prisma } = load({ ai: mkAi(() => ({ type: 'expense', category: 'Продукти', workspace: 'Особисте' })) });
     const r = res(); await handlers.post[MONO](mono('a1', -25000, 'Сільпо'), r); await tick();
     await t('звичайна витрата: 200, запис, createdAt=час події банку', () => { const row = prisma.transaction.rows.find(x => x.monoId === 'a1'); assert.strictEqual(r.code, 200); assert.strictEqual(row.category, 'Продукти'); assert.strictEqual(row.createdAt.getTime(), 1760000000000); assert.strictEqual(row.amount, 250); });
-    const r2 = res(); await handlers.post[MONO](mono('a1', -25000, 'Сільпо'), r2);
-    await t('дубль → 200, без другого запису', () => { assert.strictEqual(r2.code, 200); assert.strictEqual(prisma.transaction.rows.length, 1); });
+  const r2 = res(); await handlers.post[MONO](mono('a1', -25000, 'Сільпо'), r2);
+  await t('дубль → 200, без другого запису', () => { assert.strictEqual(r2.code, 200); assert.strictEqual(prisma.transaction.rows.length, 1); });
+  const usd = res(); await handlers.post[MONO](mono('a1-usd', -11300, 'USD-покупка', { currencyCode: 840, operationAmount: -270 }), usd); await tick();
+  await t('USD-покупка: amount=-11300 записується як 113.00 грн незалежно від operationAmount', () => { const row = prisma.transaction.rows.find(x => x.monoId === 'a1-usd'); assert.strictEqual(usd.code, 200); assert.strictEqual(row.amount, 113); });
     const r3 = res(); await handlers.post[MONO]({ ...mono('a2', 1), params: { secret: 'bad' } }, r3);
     await t('невірний секрет → 403', () => assert.strictEqual(r3.code, 403));
     const r4 = res(); const b = mono('a3', -100); delete b.body.data.statementItem.time; await handlers.post[MONO](b, r4);
@@ -92,6 +94,9 @@ const intent = (obj) => mkAi((p) => (/класифікатор намірів/.t
     await t('зняття готівки: переказ 990 + комісія 10, один batchId', () => { assert.strictEqual(rows.length, 2); assert.strictEqual(rows[0].amount, 990); assert.strictEqual(rows[1].amount, 10); assert(rows[0].batchId && rows[0].batchId === rows[1].batchId); });
     await handlers.commands.undo(mkCtx('/undo'));
     await t('/undo скасовує обидва записи', () => assert.strictEqual(prisma.transaction.rows.filter(x => !x.is_deleted).length, 0));
+    const usd = res(); await handlers.post[MONO](mono('d-usd', -11300, 'Зняття готівки', { currencyCode: 840, operationAmount: -270, commissionRate: 270, mcc: 6011 }), usd); await tick();
+    await t('USD-зняття: сума після комісії записується як 110.30 грн', () => { const row = prisma.transaction.rows.find(x => x.monoId === 'd-usd'); assert.strictEqual(usd.code, 200); assert.strictEqual(row.amount, 110.3); });
+    await t('USD-зняття: commissionRate=270 записується як 2.70 грн', () => { const row = prisma.transaction.rows.find(x => x.monoId === 'd-usd_commission'); assert.strictEqual(row.amount, 2.7); });
     const r2 = res(); await handlers.post[MONO](mono('d2', 50000, 'Повернення з банкомату', { mcc: 6011 }), r2); await tick();
     await t('ЗАРАХУВАННЯ з mcc 6011 не вважається зняттям', () => assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'd2').type, 'income'));
     const r3 = res(); await handlers.post[MONO](mono('d3', 50000, 'Переказ', { mcc: 4829 }), r3); await tick();
