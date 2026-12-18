@@ -1,18 +1,16 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const Groq = require('groq-sdk');
+const { ALL_ALLOWED_CATEGORIES } = require('./categories');
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
-const GEMINI_REQUEST_OPTIONS = { timeout: 30000 };
+
+const GEMINI_INTERACTIVE_TIMEOUT_MS = 12000;
+const GEMINI_REPORT_TIMEOUT_MS = 30000;
 
 // ==========================================
 // ⏳ СПІЛЬНІ ДОПОМІЖНІ ФУНКЦІЇ ДЛЯ AI-ЗАПИТІВ
 // ==========================================
-/**
- * ⏳ Робить паузу перед наступною спробою запиту.
- * @param {number} ms — тривалість паузи в мілісекундах.
- * @returns {Promise<void>} Обіцянка, що виконується після завершення паузи.
- */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ==========================================
@@ -20,23 +18,31 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ==========================================
 /**
  * 🤖 Запитує структуровану відповідь у Gemini та за помилки перемикається на Groq.
- * Санітар очищає обгортки розмітки й залишає зовнішній об'єкт JSON, якщо модель
- * додала до нього сторонній текст.
  * @param {string} prompt — текст запиту для обох ШІ-провайдерів.
- * @param {{json?: boolean}} [options] — чи очікується структурована відповідь JSON.
+ * @param {{json?: boolean, timeoutMs?: number, responseSchema?: object}} [options] — параметри формату та таймауту.
  * @returns {Promise<{text: string, provider: string}>} Очищена відповідь і назва провайдера.
  */
-async function generateTextWithFallback(prompt, { json = true } = {}) {
+async function generateTextWithFallback(prompt, {
+    json = true,
+    timeoutMs = GEMINI_INTERACTIVE_TIMEOUT_MS,
+    responseSchema
+} = {}) {
     let rawText;
     let providerName;
 
-    // 🤖 Спочатку звертаємося до Gemini; помилку фіксуємо перед переходом на Groq.
     try {
+        const generationConfig = json
+            ? {
+                responseMimeType: 'application/json',
+                ...(responseSchema ? { responseSchema } : {})
+            }
+            : undefined;
+
         const modelConfig = {
             model: 'gemini-3.6-flash',
-            ...(json ? { generationConfig: { responseMimeType: 'application/json' } } : {})
+            ...(generationConfig ? { generationConfig } : {})
         };
-        const model = genAI.getGenerativeModel(modelConfig, GEMINI_REQUEST_OPTIONS);
+        const model = genAI.getGenerativeModel(modelConfig, { timeout: timeoutMs });
         const result = await model.generateContent(prompt);
         rawText = result.response.text();
         providerName = 'Gemini (3.6 Flash)';
@@ -46,13 +52,13 @@ async function generateTextWithFallback(prompt, { json = true } = {}) {
             status: geminiErr.status || geminiErr.statusCode || 'N/A',
             stack: geminiErr.stack
         });
-        // 🔁 Groq підхоплює запит, якщо Gemini недоступна або відхилила його.
         try {
+            const allowedList = ALL_ALLOWED_CATEGORIES.join(', ');
             const chatCompletion = await groq.chat.completions.create({
                 messages: [
                     ...(json ? [{
                         role: 'system',
-                        content: 'You are a JSON extractor for a Ukrainian financial bot. ALL category names MUST be strictly in UKRAINIAN language (e.g. "Продукти", "Алкоголь", "Гігієна", "Підписки"). NEVER output English words for categories. Output ONLY valid JSON.'
+                        content: `You are a strict JSON extractor for a Ukrainian financial bot. ALL category names MUST be in Ukrainian and chosen STRICTLY from this list: [${allowedList}]. NEVER use Alcohol/Tobacco/Vaping or English words. Output ONLY valid JSON.`
                     }] : []),
                     { role: 'user', content: prompt }
                 ],
@@ -66,7 +72,6 @@ async function generateTextWithFallback(prompt, { json = true } = {}) {
         }
     }
 
-    // 🧹 Прибираємо обгортки розмітки та виділяємо дані JSON для подальшого розбору.
     let cleanedText = rawText.trim();
 
     if (json) {
@@ -91,13 +96,6 @@ async function generateTextWithFallback(prompt, { json = true } = {}) {
 // ==========================================
 // 💬 ДІАЛОГОВИЙ ЗАПИТ З ІСТОРІЄЮ ПОВІДОМЛЕНЬ
 // ==========================================
-/**
- * 💬 Веде розмову через Gemini та непомітно переходить на Groq у разі помилки.
- * @param {string} systemInstruction — спільні настанови для розмови.
- * @param {Array<{role: string, parts: Array<{text?: string}>}>} history — попередні повідомлення у форматі Gemini.
- * @param {string} userText — поточне повідомлення користувача.
- * @returns {Promise<{text: string, provider: string}>} Текст відповіді та назва провайдера.
- */
 async function generateChatTextWithFallback(systemInstruction, history, userText) {
     let rawText;
     let providerName;
@@ -106,7 +104,7 @@ async function generateChatTextWithFallback(systemInstruction, history, userText
         const model = genAI.getGenerativeModel({
             model: 'gemini-3.6-flash',
             systemInstruction
-        }, GEMINI_REQUEST_OPTIONS);
+        }, { timeout: GEMINI_INTERACTIVE_TIMEOUT_MS });
         const chat = model.startChat({ history });
         const result = await chat.sendMessage(userText);
         rawText = result.response.text();
@@ -147,19 +145,11 @@ async function generateChatTextWithFallback(systemInstruction, history, userText
 // ==========================================
 // 🔁 ПОВТОРНІ СПРОБИ ДЛЯ ТИМЧАСОВИХ ПОМИЛОК
 // ==========================================
-/**
- * 🔄 Повторює повний ланцюжок запитів до провайдерів після тимчасових збоїв.
- * @param {string} prompt — текст запиту для ШІ-провайдерів.
- * @param {number} [maxRetries=5] — найбільша кількість спроб.
- * @param {number} [delayMs=12000] — пауза між спробами в мілісекундах.
- * @param {{json?: boolean}} [options] — налаштування формату відповіді для провайдерів.
- * @returns {Promise<{text: string, provider: string}>} Перша успішна відповідь провайдера.
- * @throws {Error} Якщо всі спроби завершилися невдало.
- */
 async function generateTextWithRetry(prompt, maxRetries = 5, delayMs = 12000, options = {}) {
+    const retryOptions = { timeoutMs: GEMINI_REPORT_TIMEOUT_MS, ...options };
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            const result = await generateTextWithFallback(prompt, options);
+            const result = await generateTextWithFallback(prompt, retryOptions);
             return result;
         } catch (err) {
             if (attempt === maxRetries) {
@@ -170,8 +160,9 @@ async function generateTextWithRetry(prompt, maxRetries = 5, delayMs = 12000, op
     }
 }
 
-// 📦 Публічні функції для одноразових, діалогових і повторюваних AI-запитів.
 module.exports = {
+    GEMINI_INTERACTIVE_TIMEOUT_MS,
+    GEMINI_REPORT_TIMEOUT_MS,
     generateTextWithFallback,
     generateChatTextWithFallback,
     generateTextWithRetry

@@ -1,5 +1,5 @@
 @monoSecret = {{$dotenv MONO_SECRET}}
-@monoApiToken = {{$dotenv MONO_API_TOKEN}}
+@monoApiToken = {{$dotenv MONO_TOKEN}}
 
 ### 1. Перевірка локального сервера / health-check
 GET http://localhost:3000/ping
@@ -73,3 +73,10 @@ Content-Type: application/json
     }
   }
 }
+
+
+###
+
+### 6. Отримати ID Чорної картки та назви Банок
+GET https://api.monobank.ua/personal/client-info
+X-Token: {{monoApiToken}}

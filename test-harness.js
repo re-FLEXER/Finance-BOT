@@ -153,7 +153,7 @@ module.exports = function load({ ai, env = {} }) {
     Module._load = function (req, parent, isMain) { if (req in mocks) return mocks[req]; return orig.call(this, req, parent, isMain); };
     Object.assign(process.env, { MY_CHAT_ID: '111', MONO_SECRET: 'm'.repeat(40), TELEGRAM_WEBHOOK_SECRET: 't'.repeat(40), BOT_TOKEN: 'tok', PORT: '0' }, env);
     delete process.env.RENDER_EXTERNAL_URL;
-    for (const f of ['index.js', 'stats-engine.js', 'monthly-analytics.js']) delete require.cache[path.resolve('./' + f)];
+    for (const f of ['index.js', 'stats-engine.js', 'monthly-analytics.js', 'categories.js', 'monobank-rules.js']) delete require.cache[path.resolve('./' + f)];
     require('./index.js');
     Module._load = orig;
     // 💬 Створюємо повторно використовуваний mock-контекст Telegram-команд.
