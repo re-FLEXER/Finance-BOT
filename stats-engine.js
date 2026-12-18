@@ -7,19 +7,20 @@ const prisma = new PrismaClient();
 // ==========================================
 /**
  * Перераховує залишки, заощадження, борги й капітал за активними записами.
+ * @param {object} [client=prisma] — екземпляр Prisma або транзакційний клієнт.
+ * @param {{testOnly?: boolean}} [options] — режим ізольованої тестової пісочниці.
  * @returns {Promise<object>} Сукупні показники особистих фінансів і проєктів.
  */
-async function getStatsData(client = prisma) {
-    // 📥 Завантажуємо лише активні записи; усі суми далі переводимо в копійки.
+async function getStatsData(client = prisma, { testOnly = false } = {}) {
+    // 📥 Завантажуємо лише активні записи потрібного контуру; усі суми ведемо в копійках.
     const allTransactions = await client.transaction.findMany({
-        where: { is_deleted: false }
+        where: { is_deleted: false, is_test: testOnly }
     });
 
-    // Усі проміжні розрахунки ведемо в цілих копійках, щоб сума Float/Decimal
-    // значень не накопичувала похибку двійкової арифметики.
     let initBalance = 0;
     let initSaving = 0;
-    let pIncome = 0, pExpense = 0, pSaving = 0, pWithdraw = 0, wIncome = 0, wExpense = 0;
+    let pIncome = 0, pExpense = 0, pRefund = 0, pSaving = 0, pWithdraw = 0;
+    let wIncome = 0, wExpense = 0, wRefund = 0;
     let iOweTotal = 0, payDebtTotal = 0;
     let oweMeTotal = 0, getDebtTotal = 0;
 
@@ -30,6 +31,10 @@ async function getStatsData(client = prisma) {
     allTransactions.forEach(t => {
         const amount = Math.round(Number(t.amount) * 100);
         const source = t.source || 'card';
+        const addToSource = (delta) => {
+            if (source === 'cash') cashBalance += delta;
+            else cardBalance += delta;
+        };
 
         if (t.type === 'init_balance') {
             initBalance += amount;
@@ -46,47 +51,53 @@ async function getStatsData(client = prisma) {
             }
         } else if (t.type === 'withdraw_saving') {
             pWithdraw += amount;
-            cardBalance += amount;
+            addToSource(amount);
         } else if (t.workspace === 'Проєкт') {
             if (t.type === 'income') {
                 wIncome += amount;
-                if (source === 'cash') cashBalance += amount; else cardBalance += amount;
-            }
-            if (t.type === 'expense') {
+                addToSource(amount);
+            } else if (t.type === 'expense') {
                 wExpense += amount;
-                if (source === 'cash') cashBalance -= amount; else cardBalance -= amount;
+                addToSource(-amount);
+            } else if (t.type === 'refund') {
+                wRefund += amount;
+                addToSource(amount);
             }
         } else {
             if (t.type === 'income') {
                 pIncome += amount;
-                if (source === 'cash') cashBalance += amount; else cardBalance += amount;
-            }
-            if (t.type === 'expense') {
+                addToSource(amount);
+            } else if (t.type === 'expense') {
                 pExpense += amount;
-                if (source === 'cash') cashBalance -= amount; else cardBalance -= amount;
-            }
-            if (t.type === 'saving') {
+                addToSource(-amount);
+            } else if (t.type === 'refund') {
+                pRefund += amount;
+                addToSource(amount);
+            } else if (t.type === 'saving') {
                 pSaving += amount;
-                if (source === 'cash') cashBalance -= amount; else cardBalance -= amount;
-            }
-            if (t.type === 'i_owe') iOweTotal += amount;
-            if (t.type === 'pay_debt') {
+                addToSource(-amount);
+            } else if (t.type === 'i_owe') {
+                iOweTotal += amount;
+            } else if (t.type === 'take_debt') {
+                iOweTotal += amount;
+                addToSource(amount);
+            } else if (t.type === 'pay_debt') {
                 payDebtTotal += amount;
-                cardBalance -= amount;
-            }
-            if (t.type === 'owe_me') {
+                addToSource(-amount);
+            } else if (t.type === 'owe_me') {
                 oweMeTotal += amount;
-                cardBalance -= amount;
-            }
-            if (t.type === 'get_debt') {
+                addToSource(-amount);
+            } else if (t.type === 'get_debt') {
                 getDebtTotal += amount;
-                cardBalance += amount;
+                addToSource(amount);
             }
         }
     });
 
     // ⚖️ Виводимо чисті залишки, а потім переводимо копійки назад у гривні.
-    const workProfit = wIncome - wExpense;
+    const netPExpense = Math.max(0, pExpense - pRefund);
+    const netWExpense = Math.max(0, wExpense - wRefund);
+    const workProfit = wIncome - netWExpense;
     const currentIOwe = Math.max(0, iOweTotal - payDebtTotal);
     const currentOweMe = Math.max(0, oweMeTotal - getDebtTotal);
     const totalSavings = initSaving + pSaving - pWithdraw;
@@ -96,10 +107,12 @@ async function getStatsData(client = prisma) {
     return {
         initBalance: toMoney(initBalance),
         pIncome: toMoney(pIncome),
-        pExpense: toMoney(pExpense),
+        pExpense: toMoney(netPExpense),
+        pRefund: toMoney(pRefund),
         pSaving: toMoney(totalSavings),
         wIncome: toMoney(wIncome),
-        wExpense: toMoney(wExpense),
+        wExpense: toMoney(netWExpense),
+        wRefund: toMoney(wRefund),
         currentIOwe: toMoney(currentIOwe),
         currentOweMe: toMoney(currentOweMe),
         workProfit: toMoney(workProfit),

@@ -3,19 +3,12 @@ const { prisma, getStatsData } = require('./stats-engine');
 // ==========================================
 // 📅 МЕЖІ ПОТОЧНОГО ТА ПОПЕРЕДНЬОГО МІСЯЦІВ
 // ==========================================
-/**
- * 📅 Обчислює повні календарні межі поточного та попереднього місяців.
- * Межі включають першу мить першого дня та останню мить останнього дня.
- * @returns {{currentMonth: {start: Date, end: Date}, previousMonth: {start: Date, end: Date}}} Межі обох періодів.
- */
 function getMonthRanges() {
     const now = new Date();
 
-    // 🗓️ Поточний період: від початку цього місяця до його останньої мілісекунди.
     const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
     const endOfCurrentMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
 
-    // 🗓️ Попередній період: повний календарний місяць перед поточним.
     const startOfPreviousMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
     const endOfPreviousMonth = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
 
@@ -25,109 +18,133 @@ function getMonthRanges() {
     };
 }
 
+/**
+ * 🧮 Зводить витрати та повернення по категоріях у чисті (нетто) суми.
+ * Якщо повернень у категорії більше, ніж витрат за цей місяць (міжмісячне повернення),
+ * категорія обнуляється, а надлишок переноситься в priorMonthRefunds.
+ */
+function buildNetCategoryMap(expenseGroups, refundGroups) {
+    const expCents = {};
+    const refCents = {};
+
+    expenseGroups.forEach(item => {
+        expCents[item.category] = Math.round(Number(item._sum.amount || 0) * 100);
+    });
+    refundGroups.forEach(item => {
+        refCents[item.category] = Math.round(Number(item._sum.amount || 0) * 100);
+    });
+
+    const allCats = new Set([...Object.keys(expCents), ...Object.keys(refCents)]);
+    const netMap = {};
+    let totalNetExpenseCents = 0;
+    let priorMonthRefundsCents = 0;
+
+    allCats.forEach(cat => {
+        const diff = (expCents[cat] || 0) - (refCents[cat] || 0);
+        if (diff > 0) {
+            netMap[cat] = diff / 100;
+            totalNetExpenseCents += diff;
+        } else if (diff < 0) {
+            priorMonthRefundsCents += Math.abs(diff);
+        }
+    });
+
+    return {
+        netMap,
+        totalNetExpense: totalNetExpenseCents / 100,
+        priorMonthRefunds: priorMonthRefundsCents / 100
+    };
+}
+
 // ==========================================
 // 📊 ЗБІР МЕТРИК, БОРГІВ ТА ДИНАМІКИ КАТЕГОРІЙ
 // ==========================================
 /**
- * 📊 Збирає показники поточного місяця, залишки, борги та динаміку категорій.
- * Для кожної поточної категорії порівнює витрати з повним попереднім місяцем;
- * isFirstMonth буде true, якщо за попередній період немає витратних категорій.
- * @returns {Promise<{isFirstMonth: boolean, metrics: object, topCategories: Array<object>}>} Дані для місячного аудиту.
+ * 📊 Збирає чисті показники поточного місяця, залишки, борги та динаміку категорій.
+ * @param {{testOnly?: boolean}} [options] — режим ізольованої тестової пісочниці.
+ * @returns {Promise<{isFirstMonth: boolean, metrics: object, topCategories: Array<object>}>}
  */
-async function getMonthlyAnalyticsData() {
+async function getMonthlyAnalyticsData({ testOnly = false } = {}) {
     const { currentMonth, previousMonth } = getMonthRanges();
+    const baseFilter = { is_deleted: false, is_test: testOnly };
 
-    // 📊 Базові доходи, витрати та заощадження лише за поточний місяць.
-    // 📥 Паралельно читаємо місячні потоки та глобальний актуальний баланс.
-    const [incomeAgg, expenseAgg, savingAgg, globalStats] = await Promise.all([
+    const [
+        incomeAgg,
+        savingAgg,
+        globalStats,
+        currentExpGroups,
+        currentRefGroups,
+        previousExpGroups,
+        previousRefGroups
+    ] = await Promise.all([
         prisma.transaction.aggregate({
             _sum: { amount: true },
-            where: { type: 'income', is_deleted: false, createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
+            where: { ...baseFilter, type: 'income', createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
         }),
         prisma.transaction.aggregate({
             _sum: { amount: true },
-            where: { type: 'expense', is_deleted: false, createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
+            where: { ...baseFilter, type: 'saving', createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
         }),
-        prisma.transaction.aggregate({
+        getStatsData(prisma, { testOnly }),
+        prisma.transaction.groupBy({
+            by: ['category'],
             _sum: { amount: true },
-            where: { type: 'saving', is_deleted: false, createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
+            where: { ...baseFilter, type: 'expense', createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
         }),
-        getStatsData()
+        prisma.transaction.groupBy({
+            by: ['category'],
+            _sum: { amount: true },
+            where: { ...baseFilter, type: 'refund', createdAt: { gte: currentMonth.start, lte: currentMonth.end } }
+        }),
+        prisma.transaction.groupBy({
+            by: ['category'],
+            _sum: { amount: true },
+            where: { ...baseFilter, type: 'expense', createdAt: { gte: previousMonth.start, lte: previousMonth.end } }
+        }),
+        prisma.transaction.groupBy({
+            by: ['category'],
+            _sum: { amount: true },
+            where: { ...baseFilter, type: 'refund', createdAt: { gte: previousMonth.start, lte: previousMonth.end } }
+        })
     ]);
 
+    const currentNet = buildNetCategoryMap(currentExpGroups, currentRefGroups);
+    const previousNet = buildNetCategoryMap(previousExpGroups, previousRefGroups);
+
     const income = Number(incomeAgg._sum.amount || 0);
-    const expense = Number(expenseAgg._sum.amount || 0);
+    const expense = currentNet.totalNetExpense;
+    const priorMonthRefunds = currentNet.priorMonthRefunds;
     const savings = Number(savingAgg._sum.amount || 0);
     const delta = Math.round((income - expense) * 100) / 100;
 
-    // 🤝 Борги рахуються за всю історію, щоб показати актуальний залишок.
-    // 🤝 Залишки боргів рахуємо за всією історією транзакцій.
-    const [iOweAgg, payDebtAgg, oweMeAgg, getDebtAgg] = await Promise.all([
-        prisma.transaction.aggregate({ _sum: { amount: true }, where: { type: 'i_owe', is_deleted: false } }),
-        prisma.transaction.aggregate({ _sum: { amount: true }, where: { type: 'pay_debt', is_deleted: false } }),
-        prisma.transaction.aggregate({ _sum: { amount: true }, where: { type: 'owe_me', is_deleted: false } }),
-        prisma.transaction.aggregate({ _sum: { amount: true }, where: { type: 'get_debt', is_deleted: false } })
-    ]);
-
-    const myDebt = Math.max(0, Math.round((Number(iOweAgg._sum.amount || 0) - Number(payDebtAgg._sum.amount || 0)) * 100) / 100); // Скільки я винен
-    const debtToMe = Math.max(0, Math.round((Number(oweMeAgg._sum.amount || 0) - Number(getDebtAgg._sum.amount || 0)) * 100) / 100); // Скільки мені винні
-
-    const cardBalance = globalStats.personalBalance;
+    const myDebt = globalStats.currentIOwe;
+    const debtToMe = globalStats.currentOweMe;
+    const cardBalance = globalStats.cardBalance;
     const cashBalance = globalStats.cashBalance;
     const totalCapital = globalStats.totalCapital;
 
-    // 🏆 Десять найбільших категорій витрат поточного місяця.
-    // 🏆 Зіставляємо категорії витрат за поточний і попередній місяці.
-    const currentTopCategories = await prisma.transaction.groupBy({
-        by: ['category'],
-        _sum: { amount: true },
-        where: {
-            type: 'expense',
-            is_deleted: false,
-            createdAt: { gte: currentMonth.start, lte: currentMonth.end }
-        },
-        orderBy: { _sum: { amount: 'desc' } },
-        take: 10
-    });
+    const topCategoriesWithTrend = Object.entries(currentNet.netMap)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([catName, currentAmount]) => {
+            const previousAmount = previousNet.netMap[catName] || 0;
+            const diff = Math.round((currentAmount - previousAmount) * 100) / 100;
 
-    // 📈 Витрати попереднього повного місяця для порівняння трендів.
-    const previousTopCategories = await prisma.transaction.groupBy({
-        by: ['category'],
-        _sum: { amount: true },
-        where: {
-            type: 'expense',
-            is_deleted: false,
-            createdAt: { gte: previousMonth.start, lte: previousMonth.end }
-        }
-    });
-
-    // 🗂️ Зводимо попередні суми за назвою категорії для швидкого зіставлення.
-    const prevMap = {};
-    previousTopCategories.forEach(item => {
-        prevMap[item.category] = Number(item._sum.amount || 0);
-    });
-
-    // 📉 Додаємо до поточного рейтингу різницю та відсоток зміни проти минулого місяця.
-    const topCategoriesWithTrend = currentTopCategories.map(item => {
-        const catName = item.category;
-        const currentAmount = Number(item._sum.amount || 0);
-        const previousAmount = prevMap[catName] || 0;
-        const diff = Math.round((currentAmount - previousAmount) * 100) / 100;
-
-        return {
-            category: catName,
-            amount: currentAmount,
-            prevAmount: previousAmount,
-            diff: diff, // Позитивне значення = збільшення витрат, негативне = зменшення
-            diffPercentage: previousAmount > 0 ? ((diff / previousAmount) * 100).toFixed(1) : null
-        };
-    });
+            return {
+                category: catName,
+                amount: currentAmount,
+                prevAmount: previousAmount,
+                diff,
+                diffPercentage: previousAmount > 0 ? ((diff / previousAmount) * 100).toFixed(1) : null
+            };
+        });
 
     return {
-        isFirstMonth: previousTopCategories.length === 0,
+        isFirstMonth: Object.keys(previousNet.netMap).length === 0,
         metrics: {
             income,
             expense,
+            priorMonthRefunds,
             delta,
             savings,
             myDebt,
@@ -140,7 +157,6 @@ async function getMonthlyAnalyticsData() {
     };
 }
 
-// 📦 Дані цього модуля використовуються аудитором і місячним звітом.
 module.exports = {
     getMonthlyAnalyticsData
 };

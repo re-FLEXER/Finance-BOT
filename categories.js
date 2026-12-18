@@ -231,6 +231,24 @@ function normalizeCategory(rawCategory, type = 'expense') {
     return fallback;
 }
 
+/**
+ * 📐 Формує сувору JSON-схему (responseSchema) для Gemini з жорстким Enum категорій.
+ * @param {string[]} allowedTypes — дозволені типи операцій.
+ * @param {string[]} allowedCategories — дозволені категорії з Enum.
+ * @returns {object} Схема для generationConfig.responseSchema.
+ */
+function buildClassificationSchema(allowedTypes, allowedCategories) {
+    return {
+        type: 'OBJECT',
+        properties: {
+            type: { type: 'STRING', enum: allowedTypes },
+            category: { type: 'STRING', enum: allowedCategories },
+            workspace: { type: 'STRING', enum: ['Особисте', 'Проєкт'] }
+        },
+        required: ['type', 'category', 'workspace']
+    };
+}
+
 module.exports = {
     EXPENSE_CATEGORIES,
     INCOME_CATEGORIES,
@@ -239,5 +257,6 @@ module.exports = {
     MERCHANT_OVERRIDES,
     FAST_PATH_MERCHANTS,
     matchFastPathCategory,
-    normalizeCategory
+    normalizeCategory,
+    buildClassificationSchema
 };
