@@ -123,8 +123,11 @@ const intent = (obj) => mkAi((p) => (/класифікатор намірів/.t
     await handlers.on.text(mkCtx('зняв 1000'));
     await t('transfer без toSource не стає ВИТРАТОЮ (тиха підміна типу)', () => { const r = prisma.transaction.rows[0]; assert(!r || r.type !== 'expense', 'записано як ' + (r && r.type)); }); }
   { const { handlers, prisma, mkCtx } = load({ ai: intent({ isTransaction: true, intent: 'TRANSACTION', transactions: [{ amount: 200, type: 'pay_debt', source: 'card', category: 'Борг', workspace: 'Проєкт' }] }) });
-    await handlers.on.text(mkCtx('віддав борг 200'));
-    await t('pay_debt з workspace «Проєкт» → «Особисте» (stats ігнорує борги в Проєкті)', () => assert.strictEqual(prisma.transaction.rows[0].workspace, 'Особисте')); }
+  await handlers.on.text(mkCtx('віддав борг 200'));
+  const draft = prisma.pendingDraft.rows[0];
+  const draftAct = handlers.actions.find(([re]) => String(re).includes('draft_'))[1];
+  await draftAct(mkCtx('', { match: [null, 'ok', draft.id], callbackQuery: { message: { message_id: 99 } } }));
+  await t('pay_debt з workspace «Проєкт» → «Особисте» через PendingDraft', () => assert.strictEqual(prisma.transaction.rows[0].workspace, 'Особисте')); }
   { const { handlers, prisma, mkCtx } = load({ ai: intent({ isTransaction: true, intent: 'TRANSACTION', transactions: [{ amount: 10, type: 'bogus', category: 'X' }] }) });
     await handlers.on.text(mkCtx('щось')); await t('невідомий тип не перетворюється мовчки на витрату', () => assert(!prisma.transaction.rows[0] || prisma.transaction.rows[0].type !== 'expense')); }
   { const { handlers, mkCtx } = load({ ai: intent({ intent: 'SYNC', amount: '358,36' }) });

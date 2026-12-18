@@ -18,6 +18,16 @@ const {
     buildClassificationSchema
 } = require('./categories');
 
+const {
+    LOCKED_ORIGINAL_TYPES,
+    TYPE_LABELS,
+    formatSourceLabel,
+    planReplyFix,
+    createOrUpdateDraftPreview,
+    commitPendingDraft,
+    cancelPendingDraft
+} = require('./reply-fix');
+
 // ==========================================
 // ⚙️ ІНІЦІАЛІЗАЦІЯ ВЕБСЕРВЕРА, БОТА ТА ГЛОБАЛЬНИХ ОБРОБНИКІВ
 // ==========================================
@@ -568,7 +578,7 @@ async function processBalanceSync(realAmount) {
                 type: isExpenseCorrection ? 'expense' : 'income',
                 amount: absDiff,
                 source: 'card',
-                category: '🛠 Коригування',
+                category: 'Коригування',
                 description: isExpenseCorrection
                     ? `Смарт-синхронізація (невраховані витрати: -${absDiff.toFixed(2)} грн)`
                     : `Смарт-синхронізація (неврахований дохід: +${absDiff.toFixed(2)} грн)`,
@@ -580,7 +590,7 @@ async function processBalanceSync(realAmount) {
         const msg = `🔄 <b>СМАРТ-СИНХРОНІЗАЦІЯ ВИКОНАНА</b>\n━━━━━━━━━━━━━━━━━━━\n` +
                     `💳 <b>Було в боті:</b> <code>${stats.cardBalance.toFixed(2)}</code> грн\n` +
                     `🎯 <b>Встановлено факт:</b> <code>${realAmount.toFixed(2)}</code> грн\n` +
-                    `${statusIcon} <b>Коригування:</b> <code>${isExpenseCorrection ? '-' : '+'}${absDiff.toFixed(2)}</code> грн (категорія: 🛠 Коригування)\n\n` +
+                    `${statusIcon} <b>Коригування:</b> <code>${isExpenseCorrection ? '-' : '+'}${absDiff.toFixed(2)}</code> грн (категорія: Коригування)\n\n` +
                     `<i>Початковий залишок збережено без змін.</i>`;
         return { synced: true, message: msg };
     });
@@ -853,18 +863,71 @@ bot.command('stats', showStats);
  */
 bot.command('undo', async (ctx) => {
     try {
-        // 1. Знаходимо останню АКТИВНУ транзакцію
-        const lastTx = await prisma.transaction.findFirst({
-            where: { is_deleted: false, is_test: false },
-            orderBy: { createdAt: 'desc' }
-            
-        });
+        const [lastTx, lastConfirmedDraft] = await Promise.all([
+            prisma.transaction.findFirst({
+                where: { is_deleted: false, is_test: false },
+                orderBy: { createdAt: 'desc' }
+            }),
+            prisma.pendingDraft.findFirst({
+                where: { status: 'CONFIRMED', is_test: false },
+                orderBy: { createdAt: 'desc' }
+            })
+        ]);
+
+        // 1. Якщо остання зміна була Reply-to-Fix (збережено previousState) — відновлюємо оригінал і видаляємо нові записи пакета.
+        const draftMeta = lastConfirmedDraft?.previousState;
+        const matchesDraftBatch = Boolean(
+            draftMeta?.original &&
+            draftMeta?.appliedBatchId &&
+            (
+                (lastTx && lastTx.batchId === draftMeta.appliedBatchId) ||
+                !lastTx ||
+                lastConfirmedDraft.createdAt >= lastTx.createdAt
+            )
+        );
+
+        if (matchesDraftBatch) {
+            const orig = draftMeta.original;
+            const appliedBatchId = draftMeta.appliedBatchId;
+
+            await runSerializableTransaction(async (tx) => {
+                await tx.transaction.updateMany({
+                    where: { batchId: appliedBatchId },
+                    data: { is_deleted: true }
+                });
+                await tx.transaction.update({
+                    where: { id: Number(orig.id) },
+                    data: {
+                        type: orig.type,
+                        amount: orig.amount,
+                        source: orig.source || 'card',
+                        toSource: orig.toSource || null,
+                        category: orig.category,
+                        description: orig.description,
+                        workspace: orig.workspace || 'Особисте',
+                        batchId: orig.batchId || null,
+                        is_deleted: false
+                    }
+                });
+                await tx.pendingDraft.update({
+                    where: { id: lastConfirmedDraft.id },
+                    data: { status: 'CANCELLED' }
+                });
+            });
+
+            return await ctx.replyWithHTML(
+                `🔄 <b>КОРЕКЦІЮ СКАСОВАНО, ОРИГІНАЛ ВІДНОВЛЕНО!</b>\n━━━━━━━━━━━━━━━━━━━\n` +
+                `♻️ <b>Повернуто запис:</b> ${escapeHtml(orig.category)} — <code>${Number(orig.amount).toFixed(2)}</code> грн\n` +
+                `📝 <b>Опис:</b> <i>${escapeHtml(orig.description || '')}</i>\n\n` +
+                `<i>Усі додані в пакеті записи деактивовано, баланс перераховано!</i>`
+            );
+        }
 
         if (!lastTx) {
             return ctx.reply('❌ Немає активних транзакцій для скасування.');
         }
 
-        // 2. Якщо є ідентифікатор пакета — скасовуємо його повністю, інакше лише цей запис.
+        // 2. Пакетне скасування (напр. зняття готівки з комісією або пакет із тексту).
         if (lastTx.batchId) {
             const batchTxs = await prisma.transaction.findMany({
                 where: { batchId: lastTx.batchId, is_deleted: false }
@@ -875,7 +938,7 @@ bot.command('undo', async (ctx) => {
                 data: { is_deleted: true }
             });
 
-        const totalAmount = batchTxs.reduce((sum, t) => sum + Number(t.amount), 0);
+            const totalAmount = batchTxs.reduce((sum, t) => sum + Number(t.amount), 0);
 
             return await ctx.replyWithHTML(
                 `🔄 <b>ПАКЕТНУ ОПЕРАЦІЮ УСПІШНО СКАСОВАНО!</b>\n━━━━━━━━━━━━━━━━━━━\n` +
@@ -883,27 +946,24 @@ bot.command('undo', async (ctx) => {
                 `💵 <b>Загальна сума пакету:</b> <code>${totalAmount.toFixed(2)}</code> грн\n\n` +
                 `<i>Увесь ланцюжок дій деактивовано, баланс перераховано!</i>`
             );
-        } else {
-            // Одинарне скасування
-            await prisma.transaction.update({
-                where: { id: Number(lastTx.id) },
-                data: { is_deleted: true }
-            });
-
-            const typeLabel = lastTx.type === 'income' ? '🟢 Дохід' 
-                            : lastTx.type === 'expense' ? '🔴 Витрату' 
-                            : lastTx.type === 'transfer' ? '🔁 Переказ' 
-                            : '🟡 Операцію';
-
-            return await ctx.replyWithHTML(
-                `🔄 <b>ОПЕРАЦІЮ УСПІШНО СКАСОВАНО!</b>\n━━━━━━━━━━━━━━━━━━━\n` +
-                `❌ <b>Позначено як видалену:</b> ${typeLabel}\n` +
-                `💵 <b>Сума:</b> <code>${lastTx.amount.toFixed(2)}</code> грн\n` +
-                `🏷 <b>Категорія:</b> ${escapeHtml(lastTx.category)}\n` +
-                `📝 <b>Опис:</b> <i>${escapeHtml(lastTx.description)}</i>\n\n` +
-                `<i>Статистика та баланс автоматично вирівняні!</i>`
-            );
         }
+
+        // 3. Одинарне скасування.
+        await prisma.transaction.update({
+            where: { id: Number(lastTx.id) },
+            data: { is_deleted: true }
+        });
+
+        const typeLabel = TYPE_LABELS[lastTx.type] || '🟡 Операцію';
+
+        return await ctx.replyWithHTML(
+            `🔄 <b>ОПЕРАЦІЮ УСПІШНО СКАСОВАНО!</b>\n━━━━━━━━━━━━━━━━━━━\n` +
+            `❌ <b>Позначено як видалену:</b> ${typeLabel}\n` +
+            `💵 <b>Сума:</b> <code>${Number(lastTx.amount).toFixed(2)}</code> грн\n` +
+            `🏷 <b>Категорія:</b> ${escapeHtml(lastTx.category)}\n` +
+            `📝 <b>Опис:</b> <i>${escapeHtml(lastTx.description)}</i>\n\n` +
+            `<i>Статистика та баланс автоматично вирівняні!</i>`
+        );
     } catch (e) {
         console.error('💥 КРИТИЧНА ПОМИЛКА В /undo:', e);
         await ctx.reply('❌ Сталася помилка при спробі скасувати останню транзакцію.');
@@ -1065,12 +1125,29 @@ bot.command('add', async (ctx) => {
         return ctx.reply('❌ Не вдалося записати операцію до бази. Повтори команду пізніше.');
     }
 
-    const confirmation = `✅ <b>Витрату успішно додано!</b>\n\n💵 <b>Сума:</b> <code>${amount.toFixed(2)}</code> грн\n🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>\n\n🤖 <i>Оброблено через: ${provider}</i>`;
+    const sourceInfo = formatSourceLabel(savedTx);
+    const confirmation =
+        `✅ <b>Операцію успішно додано!</b>\n\n` +
+        `💵 <b>Сума:</b> <code>${amount.toFixed(2)}</code> грн (${sourceInfo})\n` +
+        `🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n` +
+        `📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n` +
+        `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>\n\n` +
+        `🤖 <i>${provider}</i> | <i>↩️ Reply для корекції</i>`;
+
+    let finalMsgId = statusMsg.message_id;
     try {
-        return await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null, confirmation, { parse_mode: 'HTML' });
+        await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null, confirmation, { parse_mode: 'HTML' });
     } catch (e) {
         console.warn('Операцію /add збережено, але не вдалося оновити повідомлення:', e.message);
-        return ctx.replyWithHTML(confirmation);
+        const fallbackMsg = await ctx.replyWithHTML(confirmation);
+        finalMsgId = fallbackMsg?.message_id || null;
+    }
+
+    if (finalMsgId) {
+        await prisma.transaction.update({
+            where: { id: savedTx.id },
+            data: { telegramMessageId: finalMsgId }
+        }).catch(() => {});
     }
 });
 
@@ -1205,6 +1282,62 @@ bot.action(/^self_tx_(income|cash|refund)_(\d+)$/, async (ctx) => {
     } catch (e) {
         console.error('💥 Помилка обробки self_tx кнопки:', e);
         await ctx.reply('❌ Не вдалося оновити операцію.');
+    }
+});
+
+/**
+ * ✅/❌ Підтвердження або скасування чернетки PendingDraft.
+ */
+bot.action(/^draft_(ok|no)_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const decision = ctx.match[1];
+    const draftId = ctx.match[2];
+
+    try {
+        if (decision === 'no') {
+            const res = await cancelPendingDraft(draftId);
+            if (!res.ok) {
+                return await ctx.editMessageText('ℹ️ Цю чернетку вже було оброблено або скасовано.');
+            }
+            return await ctx.editMessageText('🛑 <b>Чернетку скасовано.</b> База даних не змінювалась.', { parse_mode: 'HTML' });
+        }
+
+        const confirmMsgId = ctx.callbackQuery?.message?.message_id || null;
+        const result = await commitPendingDraft({
+            draftId,
+            confirmMessageId: confirmMsgId,
+            runSerializableTransaction,
+            parseAmount
+        });
+
+        if (!result.ok) {
+            const errText = result.reason === 'original_missing'
+                ? '❌ Оригінальну транзакцію вже видалено — зміни не застосовано.'
+                : result.reason === 'already_processed'
+                    ? 'ℹ️ Цю чернетку вже було оброблено.'
+                    : '❌ Не вдалося застосувати чернетку.';
+            return await ctx.editMessageText(errText);
+        }
+
+        const lines = ['✅ <b>ЗМІНИ ЗАСТОСОВАНО!</b>', '━━━━━━━━━━━━━━━━━━━'];
+        if (result.deletedOriginal) {
+            lines.push('🗑 Оригінальну транзакцію позначено видаленою.');
+        }
+        result.appliedTxs.forEach(({ op, tx }, idx) => {
+            const opTag = op === 'update' ? '✏️ Оновлено' : '➕ Додано';
+            const typeLabel = TYPE_LABELS[tx.type] || tx.type;
+            lines.push(
+                `${idx + 1}. ${opTag}: ${typeLabel}\n` +
+                `   💵 <code>${Number(tx.amount).toFixed(2)}</code> грн (${formatSourceLabel(tx)}) | 🏷 ${escapeHtml(tx.category)}\n` +
+                `   📝 <i>${escapeHtml(tx.description || '')}</i>`
+            );
+        });
+        lines.push('\n<i>↩️ /undo скасує весь пакет і відновить оригінал.</i>');
+
+        await ctx.editMessageText(lines.join('\n'), { parse_mode: 'HTML' });
+    } catch (e) {
+        console.error('💥 Помилка обробки кнопки чернетки:', e);
+        await ctx.reply('❌ Сталася помилка при застосуванні чернетки.');
     }
 });
 
@@ -1502,6 +1635,7 @@ bot.on('text', async (ctx) => {
 
                 await prisma.$transaction([
                     prisma.transaction.deleteMany({}),
+                    prisma.pendingDraft.deleteMany({}),
                     prisma.chatHistory.deleteMany({}),
                     prisma.reportQueue.deleteMany({})
                 ]);
@@ -1584,6 +1718,88 @@ bot.on('text', async (ctx) => {
         }
     }
 
+// 💬 3.5. REPLY-TO-FIX: корекція існуючої транзакції або уточнення активної чернетки Preview.
+    const replyToMsgId = ctx.message.reply_to_message?.message_id;
+    if (replyToMsgId) {
+        const activeDraft = await prisma.pendingDraft.findFirst({
+            where: { previewMessageId: replyToMsgId, status: 'PENDING' }
+        });
+
+        if (activeDraft) {
+            await ctx.sendChatAction('typing').catch(() => {});
+            try {
+                const origTx = activeDraft.originalTxId
+                    ? await prisma.transaction.findUnique({ where: { id: activeDraft.originalTxId } })
+                    : null;
+                const plan = await planReplyFix({
+                    originalTx: origTx,
+                    previousActions: activeDraft.proposedActions,
+                    userReply: userText,
+                    parseAmount
+                });
+
+                if (!plan.ok) {
+                    return await ctx.reply(`⚠️ Не вдалося перерахувати чернетку: ${plan.error}. Спробуй сформулювати точніше.`);
+                }
+
+                await createOrUpdateDraftPreview({
+                    ctx,
+                    existingDraft: activeDraft,
+                    originalTx: origTx,
+                    actions: plan.actions,
+                    explanation: plan.explanation,
+                    isTest: activeDraft.is_test,
+                    escapeHtml
+                });
+                return;
+            } catch (e) {
+                console.error('💥 Помилка ітерації по чернетці Preview:', e);
+                return await ctx.reply('❌ Не вдалося оновити чернетку (сервери AI тимчасово недоступні).');
+            }
+        }
+
+        const repliedTx = await prisma.transaction.findFirst({
+            where: { telegramMessageId: replyToMsgId }
+        });
+
+        if (repliedTx) {
+            if (repliedTx.is_deleted) {
+                return await ctx.reply('❌ Цю транзакцію вже видалено — її не можна редагувати.');
+            }
+            if (LOCKED_ORIGINAL_TYPES.has(repliedTx.type)) {
+                return await ctx.reply('⚠️ Початкові залишки не змінюються через Reply — скористайся /setbalance або /setsavings.');
+            }
+
+            await ctx.sendChatAction('typing').catch(() => {});
+            try {
+                const plan = await planReplyFix({
+                    originalTx: repliedTx,
+                    previousActions: null,
+                    userReply: userText,
+                    parseAmount
+                });
+
+                if (!plan.ok) {
+                    return await ctx.reply(`⚠️ Не вдалося розкласти уточнення: ${plan.error}. Спробуй переформулювати.`);
+                }
+
+                await createOrUpdateDraftPreview({
+                    ctx,
+                    existingDraft: null,
+                    originalTx: repliedTx,
+                    actions: plan.actions,
+                    explanation: plan.explanation,
+                    isTest: repliedTx.is_test,
+                    escapeHtml
+                });
+                return;
+            } catch (e) {
+                console.error('💥 Помилка Reply-to-Fix:', e);
+                return await ctx.reply('❌ Не вдалося побудувати план змін (сервери AI тимчасово недоступні).');
+            }
+        }
+    }
+
     // 🤖 4. Визначаємо намір звичайного текстового повідомлення.
     await ctx.sendChatAction('typing').catch(() => {});
     const intentData = await classifyUserIntent(userText);
@@ -1635,45 +1851,21 @@ bot.on('text', async (ctx) => {
             });
         }
 
-        const batchId = normalizedTransactions.length > 1 ? crypto.randomUUID() : null;
-        const createdTxList = await prisma.$transaction(async (tx) => {
-            const savedTransactions = [];
-            for (const normalizedTx of normalizedTransactions) {
-                savedTransactions.push(await tx.transaction.create({
-                    data: { ...normalizedTx, batchId }
-                }));
-            }
-            return savedTransactions;
+        const draftActions = normalizedTransactions.map((txData) => ({
+            op: 'create',
+            ...txData
+        }));
+
+        await createOrUpdateDraftPreview({
+            ctx,
+            existingDraft: null,
+            originalTx: null,
+            actions: draftActions,
+            explanation: 'Перевір розпізнану операцію перед записом у базу.',
+            isTest: false,
+            escapeHtml
         });
-
-        if (createdTxList.length === 1) {
-            // Одинарна транзакція
-            const tx = createdTxList[0];
-            const icon = tx.type === 'income' ? '🟢' : tx.type === 'transfer' ? '🔁' : tx.type === 'withdraw_saving' ? '🏦' : '🔴';
-            const sourceInfo = tx.type === 'transfer' 
-                ? ` (${tx.source === 'card' ? '💳' : '💵'} ➔ ${tx.toSource === 'cash' ? '💵' : '💳'})`
-                : tx.type === 'withdraw_saving' ? ' (🏦 Банка ➔ 💳 Картка)'
-                : ` (${tx.source === 'cash' ? '💵 Готівка' : '💳 Картка'})`;
-
-            return await ctx.replyWithHTML(
-                `✅ <b>Транзакцію зафіксовано!</b>\n\n` +
-                `${icon} <b>Сума:</b> <code>${tx.amount.toFixed(2)}</code> грн${sourceInfo}\n` +
-                `🏷 <b>Категорія:</b> ${escapeHtml(tx.category)}\n` +
-                `📦 <b>Простір:</b> ${escapeHtml(tx.workspace || 'Особисте')}\n` +
-                `📝 <b>Опис:</b> <i>${escapeHtml(tx.description)}</i>`,
-                Markup.inlineKeyboard([[Markup.button.callback('✏️ Уточнити', `edit_${tx.id}`)]])
-            );
-        } else {
-            // 📦 Показуємо підсумок пакета операцій.
-            let msg = `📦 <b>ПАКЕТНО ОБРОБЛЕНО (${createdTxList.length} ОПЕРАЦІЙ)</b>\n━━━━━━━━━━━━━━━━━━━\n`;
-            createdTxList.forEach((tx, idx) => {
-                const icon = tx.type === 'income' ? '🟢' : tx.type === 'transfer' ? '🔁' : '🔴';
-                msg += `${idx + 1}. ${icon} <b>${tx.amount.toFixed(2)} грн</b> — ${escapeHtml(tx.category)} (<i>${escapeHtml(tx.description)}</i>)\n`;
-            });
-            msg += `\n<i>Усі операції пов'язані в один пакет. Команда /undo скасує весь ланцюжок.</i>`;
-
-            return await ctx.replyWithHTML(msg);
-        }
+        return;
     }
 
     // 🌟 5. Запитання й звичайну розмову передаємо фінансовому раднику.
@@ -1896,10 +2088,11 @@ app.post('/monobank/:secret', async (req, res) => {
                 const headerTag = rule.label ? escapeHtml(rule.label) : 'Швидке правило';
                 const hintBlock = rule.hint ? `\n\n${escapeHtml(rule.hint)}` : '';
                 const msg = `🏦 <b>Monobank</b> | ${headerTag}\n\n` +
-                            `📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n` +
-                            `🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n\n` +
-                            `${typeIcon} <b>Сума:</b> <code>${Number(savedTx.amount).toFixed(2)}</code> грн\n` +
-                            `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>${hintBlock}`;
+                          `📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n` +
+                          `🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n\n` +
+                          `${typeIcon} <b>Сума:</b> <code>${Number(savedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(savedTx)})\n` +
+                          `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>${hintBlock}\n\n` +
+                          `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
                 try {
                     const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
@@ -1969,10 +2162,11 @@ app.post('/monobank/:secret', async (req, res) => {
                 const cleanDescription = escapeHtml(description);
                 const cleanCategory = escapeHtml(enrichedTx.category);
                 const msg = `🏦 <b>Monobank</b> | Автоматично\n\n` +
-                            `📦 <b>Простір:</b> ${escapeHtml(enrichedTx.workspace)}\n` +
-                            `🏷 <b>Категорія:</b> ${cleanCategory}\n\n` +
-                            `💵 <b>Сума:</b> <code>${Number(enrichedTx.amount).toFixed(2)}</code> грн\n` +
-                            `📝 <b>Опис:</b> <i>${cleanDescription}</i>`;
+                         `📦 <b>Простір:</b> ${escapeHtml(enrichedTx.workspace)}\n` +
+                         `🏷 <b>Категорія:</b> ${cleanCategory}\n\n` +
+                         `💵 <b>Сума:</b> <code>${Number(enrichedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(enrichedTx)})\n` +
+                         `📝 <b>Опис:</b> <i>${cleanDescription}</i>\n\n` +
+                         `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
 
                 const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                     parse_mode: 'HTML',
