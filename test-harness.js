@@ -36,6 +36,18 @@ function makeDb() {
         return r[k] === v;
     });
 
+    const sortBy = (sourceArr, filtered, orderBy) => {
+        if (!orderBy) return filtered;
+        const [field, dir] = Object.entries(orderBy)[0];
+        const mul = dir === 'desc' ? -1 : 1;
+        return [...filtered].sort((a, b) => {
+            const av = a[field] instanceof Date ? a[field].getTime() : a[field];
+            const bv = b[field] instanceof Date ? b[field].getTime() : b[field];
+            if (av !== bv) return av > bv ? mul : -mul;
+            return (sourceArr.indexOf(a) - sourceArr.indexOf(b)) * mul;
+        });
+    };
+
     const t = {
         rows,
         create: async ({ data }) => {
@@ -57,13 +69,37 @@ function makeDb() {
             };
             rows.push(row); return { ...row };
         },
-        findMany: async ({ where } = {}) => rows.filter(r => match(r, where)).map(r => ({ ...r })),
-        findFirst: async ({ where } = {}) => rows.filter(r => match(r, where)).slice(-1).map(r => ({ ...r }))[0] || null,
+        findMany: async ({ where, orderBy } = {}) => sortBy(rows, rows.filter(r => match(r, where)), orderBy).map(r => ({ ...r })),
+        findFirst: async ({ where, orderBy } = {}) => {
+            const filtered = rows.filter(r => match(r, where));
+            if (filtered.length === 0) return null;
+            const target = orderBy ? sortBy(rows, filtered, orderBy)[0] : filtered[filtered.length - 1];
+            return target ? { ...target } : null;
+        },
         findUnique: async ({ where }) => { const r = rows.find(r => Object.entries(where).every(([k, v]) => r[k] === v)); return r ? { ...r } : null; },
         update: async ({ where, data }) => { const r = rows.find(r => r.id === where.id); Object.entries(data).forEach(([k, v]) => { if (v !== undefined) r[k] = v; }); return { ...r }; },
-        updateMany: async ({ where, data }) => { rows.filter(r => match(r, where)).forEach(r => Object.assign(r, data)); },
-        deleteMany: async ({ where } = {}) => { for (let i = rows.length - 1; i >= 0; i--) if (match(rows[i], where)) rows.splice(i, 1); },
-        aggregate: async () => ({ _sum: { amount: 0 } }), groupBy: async () => [],
+        updateMany: async ({ where, data }) => { const matched = rows.filter(r => match(r, where)); matched.forEach(r => Object.assign(r, data)); return { count: matched.length }; },
+        deleteMany: async ({ where } = {}) => {
+            let count = 0;
+            for (let i = rows.length - 1; i >= 0; i--) {
+                if (match(rows[i], where)) { rows.splice(i, 1); count++; }
+            }
+            return { count };
+        },
+        aggregate: async ({ where } = {}) => {
+            const matched = rows.filter(r => match(r, where));
+            const sumCents = matched.reduce((acc, r) => acc + Math.round(Number(r.amount || 0) * 100), 0);
+            return { _sum: { amount: matched.length ? sumCents / 100 : null } };
+        },
+        groupBy: async ({ by, where } = {}) => {
+            const field = by[0];
+            const groups = new Map();
+            rows.filter(r => match(r, where)).forEach(r => {
+                const key = r[field];
+                groups.set(key, (groups.get(key) || 0) + Math.round(Number(r.amount || 0) * 100));
+            });
+            return [...groups.entries()].map(([k, cents]) => ({ [field]: k, _sum: { amount: cents / 100 } }));
+        },
     };
 
     const pendingDraft = {
@@ -82,19 +118,30 @@ function makeDb() {
             };
             draftRows.push(row); return { ...row };
         },
-        findMany: async ({ where } = {}) => draftRows.filter(r => match(r, where)).map(r => ({ ...r })),
-        findFirst: async ({ where } = {}) => draftRows.filter(r => match(r, where)).slice(-1).map(r => ({ ...r }))[0] || null,
+        findMany: async ({ where, orderBy } = {}) => sortBy(draftRows, draftRows.filter(r => match(r, where)), orderBy).map(r => ({ ...r })),
+        findFirst: async ({ where, orderBy } = {}) => {
+            const filtered = draftRows.filter(r => match(r, where));
+            if (filtered.length === 0) return null;
+            const target = orderBy ? sortBy(draftRows, filtered, orderBy)[0] : filtered[filtered.length - 1];
+            return target ? { ...target } : null;
+        },
         findUnique: async ({ where }) => { const r = draftRows.find(r => Object.entries(where).every(([k, v]) => r[k] === v)); return r ? { ...r } : null; },
         update: async ({ where, data }) => { const r = draftRows.find(r => r.id === where.id); Object.entries(data).forEach(([k, v]) => { if (v !== undefined) r[k] = v; }); return { ...r }; },
-        updateMany: async ({ where, data }) => { draftRows.filter(r => match(r, where)).forEach(r => Object.assign(r, data)); },
-        deleteMany: async ({ where } = {}) => { for (let i = draftRows.length - 1; i >= 0; i--) if (match(draftRows[i], where)) draftRows.splice(i, 1); },
+        updateMany: async ({ where, data }) => { const matched = draftRows.filter(r => match(r, where)); matched.forEach(r => Object.assign(r, data)); return { count: matched.length }; },
+        deleteMany: async ({ where } = {}) => {
+            let count = 0;
+            for (let i = draftRows.length - 1; i >= 0; i--) {
+                if (match(draftRows[i], where)) { draftRows.splice(i, 1); count++; }
+            }
+            return { count };
+        },
     };
 
     const prisma = {
         transaction: t,
         pendingDraft,
-        chatHistory: { create: async () => {}, findMany: async () => [], deleteMany: async () => {} },
-        reportQueue: { findMany: async () => [], create: async () => {}, deleteMany: async () => {}, update: async () => {} },
+        chatHistory: { create: async () => {}, findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
+        reportQueue: { findMany: async () => [], create: async () => {}, deleteMany: async () => ({ count: 0 }), update: async () => {} },
         $connect: async () => {}, $queryRaw: async () => [{ '?column?': 1 }],
         $transaction: async (arg) => {
             if (typeof arg === 'function') {
@@ -151,6 +198,9 @@ module.exports = function load({ ai, env = {} }) {
     };
     const orig = Module._load;
     Module._load = function (req, parent, isMain) { if (req in mocks) return mocks[req]; return orig.call(this, req, parent, isMain); };
+    for (const k of ['MONO_CARD_ACCOUNT_ID', 'OWN_JAR_NAMES', 'SELF_TRANSFER_PATTERNS', 'NOVAPAY_OUT_PATTERNS']) {
+        delete process.env[k];
+    }
     Object.assign(process.env, { MY_CHAT_ID: '111', MONO_SECRET: 'm'.repeat(40), TELEGRAM_WEBHOOK_SECRET: 't'.repeat(40), BOT_TOKEN: 'tok', PORT: '0' }, env);
     delete process.env.RENDER_EXTERNAL_URL;
     for (const f of ['index.js', 'stats-engine.js', 'monthly-analytics.js', 'categories.js', 'monobank-rules.js', 'reply-fix.js']) delete require.cache[path.resolve('./' + f)];

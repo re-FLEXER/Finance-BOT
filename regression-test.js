@@ -180,6 +180,272 @@ const intent = (obj) => mkAi((p) => (/класифікатор намірів/.t
   { const { handlers } = load({ ai: mkAi(() => ({})) });
     const r = res(); await handlers.get['/ping']({}, r); await t('/ping 200 коли БД жива і вебхук готовий', () => assert.strictEqual(r.code, 200)); }
 
+// ==========================================
+  // 🚀 H. ЯДРО v5: БАНКИ, NOVAPAY, REFUND, ENUM, REPLY-TO-FIX ТА ПІСОЧНИЦЯ
+  // ==========================================
+  console.log('\nH) Ядро v5 (Банки, NovaPay, Refund, Enum, Reply-to-Fix, Пісочниця)');
+
+  // H1. Ізоляція Чорної картки, власна Банка vs чужа Банка (донат)
+  { let aiCalls = 0;
+    const { handlers, prisma } = load({
+      ai: mkAi(() => { aiCalls++; return { type: 'expense', category: 'Подарунки', workspace: 'Особисте' }; }),
+      env: { MONO_CARD_ACCOUNT_ID: 'black-acc', OWN_JAR_NAMES: 'Подушка безпеки' }
+    });
+    const { getStatsData } = require('./stats-engine');
+    const mkAcc = (acc, id, amount, desc) => {
+      const req = mono(id, amount, desc);
+      req.body.data.account = acc;
+      return req;
+    };
+
+    const rJar = res(); await handlers.post[MONO](mkAcc('jar-acc', 'h-jar-dup', 100000, 'З Чорної картки'), rJar); await tick();
+    await t('вебхук із рахунку Банки ігнорується → 0 дублів', () => {
+      assert.strictEqual(rJar.code, 200);
+      assert.strictEqual(prisma.transaction.rows.length, 0);
+    });
+
+    await handlers.post[MONO](mkAcc('black-acc', 'h-jar-in', -100000, 'Поповнення «Подушка безпеки»'), res()); await tick();
+    await handlers.post[MONO](mkAcc('black-acc', 'h-jar-out', 40000, 'Часткове зняття банки «Подушка безпеки»'), res()); await tick();
+    const sJar = await getStatsData();
+    await t('своя Банка: поповнення → saving, зняття → withdraw_saving (без AI)', () => {
+      assert.strictEqual(sJar.pSaving, 600);
+      assert.strictEqual(sJar.pExpense, 0);
+      assert.strictEqual(sJar.pIncome, 0);
+      assert.strictEqual(aiCalls, 0);
+    });
+
+    await handlers.post[MONO](mkAcc('black-acc', 'h-donate', -30000, 'Поповнення банки «На дрони ЗСУ»'), res()); await tick();
+    await t('чужа Банка (донат) НЕ стає saving, а йде у витрати', () => {
+      const row = prisma.transaction.rows.find(x => x.monoId === 'h-donate');
+      assert.strictEqual(row.type, 'expense');
+      assert.strictEqual(aiCalls, 1);
+    });
+  }
+
+  // H2. Вхідний «Від: Prystupa Vadym» (3 кнопки)
+  { let aiCalls = 0;
+    const { handlers, prisma, mkCtx } = load({
+      ai: mkAi(() => { aiCalls++; return {}; }),
+      env: { SELF_TRANSFER_PATTERNS: 'prystupa vadym' }
+    });
+    const { getStatsData } = require('./stats-engine');
+    const selfAct = handlers.actions.find(([re]) => String(re).includes('self_tx_'))[1];
+
+    await handlers.post[MONO](mono('h-self-1', 500000, 'Від: Prystupa Vadym'), res()); await tick();
+    const tx1 = prisma.transaction.rows.find(x => x.monoId === 'h-self-1');
+    await selfAct(mkCtx('', { match: [null, 'income', String(tx1.id)] }));
+    await t('Від: Prystupa Vadym → кнопка «ЗП» дає income без зміни готівки', async () => {
+      const s = await getStatsData();
+      assert.strictEqual(aiCalls, 0);
+      assert.strictEqual(s.pIncome, 5000);
+      assert.strictEqual(s.cashBalance, 0);
+    });
+
+    await handlers.post[MONO](mono('h-self-2', 100000, 'Від: Prystupa Vadym'), res()); await tick();
+    const tx2 = prisma.transaction.rows.find(x => x.monoId === 'h-self-2');
+    await selfAct(mkCtx('', { match: [null, 'cash', String(tx2.id)] }));
+    await t('Від: Prystupa Vadym → кнопка «Своя готівка» дає transfer cash→card', () => {
+      const updated = prisma.transaction.rows.find(x => x.id === tx2.id);
+      assert.strictEqual(updated.type, 'transfer');
+      assert.strictEqual(updated.source, 'cash');
+      assert.strictEqual(updated.toSource, 'card');
+    });
+
+    await handlers.post[MONO](mono('h-self-3', 171000, 'Від: Prystupa Vadym'), res()); await tick();
+    const tx3 = prisma.transaction.rows.find(x => x.monoId === 'h-self-3');
+    await selfAct(mkCtx('', { match: [null, 'refund', String(tx3.id)] }));
+    await t('Від: Prystupa Vadym → кнопка «Повернення» дає refund (дохід = 0)', async () => {
+      const updated = prisma.transaction.rows.find(x => x.id === tx3.id);
+      assert.strictEqual(updated.type, 'refund');
+      assert.strictEqual((await getStatsData()).pIncome, 5000);
+    });
+  }
+
+  // H3. Скасування, поріг Нової пошти, маска картки, NovaPay out, Fast-Path без AI
+  { let aiCalls = 0;
+    const { handlers, prisma, sent } = load({
+      ai: mkAi(() => { aiCalls++; return { type: 'expense', category: 'Алкоголь', workspace: 'Особисте' }; }),
+      env: { NOVAPAY_OUT_PATTERNS: '517547******1703' }
+    });
+    await handlers.post[MONO](mono('h-cancel', 4355, 'Скасування. Google'), res()); await tick();
+    await t('Скасування. Google → авто refund у Підписки та зв\'язок', () => {
+      const r = prisma.transaction.rows.find(x => x.monoId === 'h-cancel');
+      assert.strictEqual(r.type, 'refund');
+      assert.strictEqual(r.category, 'Підписки та зв\'язок');
+    });
+
+    await handlers.post[MONO](mono('h-np-small', -9000, 'Нова пошта'), res()); await tick();
+    await handlers.post[MONO](mono('h-np-cod', -177778, 'Нова пошта'), res()); await tick();
+    await t('Нова пошта: 90 грн → доставка, 1777.78 грн → Інше + підказка наложки', () => {
+      assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'h-np-small').category, 'Пошта та доставка');
+      assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'h-np-cod').category, 'Інше');
+      assert(sent.some(m => String(m[1] || '').includes('наложку')));
+    });
+
+    await handlers.post[MONO](mono('h-mask', -35000, '516874******8799'), res()); await tick();
+    await handlers.post[MONO](mono('h-np-out', -200000, '517547******1703', { commissionRate: 1000 }), res()); await tick();
+    await handlers.post[MONO](mono('h-atb', -12460, 'АТБ'), res()); await tick();
+    await t('сліпа маска, NovaPay out (зі сплітом комісії) та АТБ Fast-Path працюють без AI', () => {
+      assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'h-mask').category, 'Інше');
+      const npOut = prisma.transaction.rows.find(x => x.monoId === 'h-np-out');
+      const npComm = prisma.transaction.rows.find(x => x.monoId === 'h-np-out_commission');
+      assert.strictEqual(npOut.type, 'transfer');
+      assert.strictEqual(npOut.amount, 1990);
+      assert.strictEqual(npComm.amount, 10);
+      assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'h-atb').category, 'Продукти');
+      assert.strictEqual(aiCalls, 0);
+    });
+
+    await handlers.post[MONO](mono('h-alc', -5000, 'Якийсь невідомий магазин'), res()); await tick();
+    await t('Enum-захист: «Алкоголь» від AI блокується → Інше', () => {
+      assert.strictEqual(prisma.transaction.rows.find(x => x.monoId === 'h-alc').category, 'Інше');
+    });
+  }
+
+  // H4. Математика сплітів (refund), міжмісячного повернення, боргів (take_debt / cash) та /sync_cash
+  { const { handlers, prisma, mkCtx } = load({ ai: mkAi(() => ({})) });
+    const { getStatsData } = require('./stats-engine');
+    const { getMonthlyAnalyticsData } = require('./monthly-analytics');
+
+    await prisma.transaction.create({ data: { type: 'expense', amount: 400, source: 'card', category: 'Кафе та ресторани' } });
+    await prisma.transaction.create({ data: { type: 'refund', amount: 200, source: 'cash', category: 'Кафе та ресторани' } });
+    await t('піца -400 (card) + refund +200 (cash) → чиста витрата 200, дохід 0, кеш +200', async () => {
+      const s = await getStatsData();
+      assert.strictEqual(s.pExpense, 200);
+      assert.strictEqual(s.pIncome, 0);
+      assert.strictEqual(s.cardBalance, -400);
+      assert.strictEqual(s.cashBalance, 200);
+    });
+
+    prisma.transaction.rows.length = 0;
+    await prisma.transaction.create({ data: { type: 'refund', amount: 2500, source: 'card', category: 'Одяг та взуття' } });
+    await t('міжмісячний refund 2500 → категорія не в мінусі, priorMonthRefunds = 2500', async () => {
+      const m = await getMonthlyAnalyticsData();
+      assert.strictEqual(m.metrics.expense, 0);
+      assert.strictEqual(m.metrics.priorMonthRefunds, 2500);
+      assert.strictEqual(m.topCategories.length, 0);
+    });
+
+    prisma.transaction.rows.length = 0;
+    await prisma.transaction.create({ data: { type: 'take_debt', amount: 2000, source: 'cash', category: 'Борг' } });
+    await prisma.transaction.create({ data: { type: 'owe_me', amount: 300, source: 'cash', category: 'Борг' } });
+    await prisma.transaction.create({ data: { type: 'pay_debt', amount: 500, source: 'cash', category: 'Борг' } });
+    await prisma.transaction.create({ data: { type: 'get_debt', amount: 300, source: 'cash', category: 'Борг' } });
+    await t('готівкові борги та take_debt змінюють cashBalance, не чіпаючи cardBalance', async () => {
+      const s = await getStatsData();
+      assert.strictEqual(s.cardBalance, 0);
+      assert.strictEqual(s.cashBalance, 1500);
+      assert.strictEqual(s.currentIOwe, 1500);
+      assert.strictEqual(s.currentOweMe, 0);
+      assert.strictEqual(s.totalCapital, 0);
+    });
+
+    await handlers.commands.sync_cash(mkCtx('/sync_cash 1000'));
+    await t('/sync_cash 1000 вирівнює готівку без впливу на картку', async () => {
+      const s = await getStatsData();
+      assert.strictEqual(s.cashBalance, 1000);
+      assert.strictEqual(s.cardBalance, 0);
+      assert.strictEqual(s.pExpense, 500);
+    });
+  }
+
+  // H5. Reply-to-Fix: мамина посилка, ітерація по чернетці, попередження ⚠️, Скасувати, Підтвердити, розумний /undo
+  { let aiReply = {};
+    const { handlers, prisma, mkCtx } = load({ ai: mkAi(() => aiReply) });
+    const { getStatsData } = require('./stats-engine');
+    const draftAct = handlers.actions.find(([re]) => String(re).includes('draft_'))[1];
+
+    const now = Date.now();
+    const origTx = await prisma.transaction.create({
+      data: { monoId: 'h-parcel', type: 'expense', amount: 400, source: 'card', category: 'Інше', description: '516874******8799', telegramMessageId: 500, createdAt: new Date(now - 60000) }
+    });
+    // Додаємо новішу транзакцію після посилки (10 сек тому), щоб перевірити розумний /undo на старому чеку!
+    await prisma.transaction.create({
+      data: { monoId: 'h-newer', type: 'expense', amount: 50, source: 'card', category: 'Продукти', description: 'Вода', createdAt: new Date(now - 10000) }
+    });
+
+    // Спершу AI помилився із сумою по картці (-300 замість -400) — перевіряємо ⚠️ у Preview
+    aiReply = {
+      explanation: 'Тестова помилка суми',
+      actions: [{ op: 'update', type: 'transfer', amount: 300, source: 'card', toSource: 'cash', category: 'Переказ', description: 'Посилка' }]
+    };
+    const c1 = mkCtx('мамина посилка', { message: { text: 'мамина посилка', reply_to_message: { message_id: 500 } } });
+    await handlers.on.text(c1);
+    const draft = prisma.pendingDraft.rows[0];
+    await t('Reply-to-Fix створює чернетку без зміни БД і показує ⚠️ при розбіжності по картці', () => {
+      assert(draft && draft.status === 'PENDING');
+      assert.strictEqual(prisma.transaction.rows[0].type, 'expense');
+      assert(/Перевір суму по картці/.test(c1.replies[0] || ''));
+    });
+
+    // Ітерація по чернетці (Reply на Preview): правильний план маминої посилки (-400 card->cash + 100 income cash)
+    aiReply = {
+      explanation: 'Транзит 400 + решта 100 кешем',
+      actions: [
+        { op: 'update', type: 'transfer', amount: 400, source: 'card', toSource: 'cash', category: 'Переказ', description: 'Мамина посилка' },
+        { op: 'create', type: 'income', amount: 100, source: 'cash', toSource: null, category: 'Інше', description: 'Решта від мами' }
+      ]
+    };
+    const c2 = mkCtx('виправ на 400 і 100 кешем', { message: { text: 'виправ на 400 і 100 кешем', reply_to_message: { message_id: draft.previewMessageId } } });
+    await handlers.on.text(c2);
+    await draftAct(mkCtx('', { match: [null, 'ok', draft.id], callbackQuery: { message: { message_id: 777 } } }));
+    await t('мамина посилка через Reply→Preview→✅: витрата=50 (лише вода), дохід=100, кеш=+500', async () => {
+      const s = await getStatsData();
+      assert.strictEqual(s.pExpense, 50);
+      assert.strictEqual(s.pIncome, 100);
+      assert.strictEqual(s.cardBalance, -450);
+      assert.strictEqual(s.cashBalance, 500);
+    });
+
+    await handlers.commands.undo(mkCtx('/undo'));
+    await t('розумний /undo відновлює оригінал Monobank і видаляє додані записи пакета', () => {
+      const restored = prisma.transaction.rows.find(x => x.id === origTx.id);
+      const created = prisma.transaction.rows.find(x => x.description === 'Решта від мами');
+      const newer = prisma.transaction.rows.find(x => x.monoId === 'h-newer');
+      assert.strictEqual(restored.type, 'expense');
+      assert.strictEqual(restored.amount, 400);
+      assert.strictEqual(restored.is_deleted, false);
+      assert.strictEqual(created.is_deleted, true);
+      assert.strictEqual(newer.is_deleted, false);
+    });
+
+    // Перевірка кнопки ❌ Скасувати
+    const cCancel = mkCtx('розбий чек', { message: { text: 'розбий чек', reply_to_message: { message_id: 500 } } });
+    await handlers.on.text(cCancel);
+    const draft2 = prisma.pendingDraft.rows[prisma.pendingDraft.rows.length - 1];
+    await draftAct(mkCtx('', { match: [null, 'no', draft2.id] }));
+    await t('кнопка ❌ Скасувати переводить чернетку в CANCELLED і не чіпає БД', () => {
+      assert.strictEqual(prisma.pendingDraft.rows.find(d => d.id === draft2.id).status, 'CANCELLED');
+      assert.strictEqual(prisma.transaction.rows.find(x => x.id === origTx.id).type, 'expense');
+    });
+  }
+
+  // H6. Ізольована пісочниця (is_test: true)
+  { const { handlers, prisma, mkCtx } = load({ ai: mkAi(() => ({})) });
+    const { getStatsData } = require('./stats-engine');
+    await prisma.transaction.create({ data: { type: 'expense', amount: 100, category: 'Продукти', description: 'Реальна' } });
+
+    // Без заголовка X-Test-Mode вебхук test_ ігнорується
+    await handlers.post[MONO](mono('test_plain_1', -15000, 'АТБ'), res()); await tick();
+    assert.strictEqual(prisma.transaction.rows.filter(x => x.is_test).length, 0);
+
+    // Із заголовком X-Test-Mode: true — йде в пісочницю
+    const testReq = { ...mono('test_sb_1', -15000, 'АТБ'), get: (h) => (h.toLowerCase() === 'x-test-mode' ? 'true' : undefined) };
+    await handlers.post[MONO](testReq, res()); await tick();
+    const cStats = mkCtx('/test_stats');
+    await handlers.commands.test_stats(cStats);
+    await t('пісочниця is_test: true ізольована від реальної статистики й видна в /test_stats', async () => {
+      assert.strictEqual((await getStatsData()).pExpense, 100);
+      assert(/150\.00/.test(cStats.replies[0] || ''));
+    });
+
+    await handlers.commands.test_clean(mkCtx('/test_clean'));
+    await t('/test_clean видаляє тільки тестові записи, реальна база ціла', () => {
+      assert.strictEqual(prisma.transaction.rows.filter(x => x.is_test).length, 0);
+      assert.strictEqual(prisma.transaction.rows.filter(x => !x.is_test).length, 1);
+    });
+  }
+
   // ==========================================
   // 🧾 ПІДСУМОК ПРОГОНУ Й КОД ЗАВЕРШЕННЯ
   // ==========================================

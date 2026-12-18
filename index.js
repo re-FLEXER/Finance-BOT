@@ -854,6 +854,84 @@ bot.command('getdebt', async (ctx) => {
 bot.command('stats', showStats);
 
 // ==========================================
+// 🧪 ІЗОЛЬОВАНА ПІСОЧНИЦЯ (is_test: true)
+// ==========================================
+bot.command('test_stats', async (ctx) => {
+    try {
+        const stats = await getStatsData(prisma, { testOnly: true });
+        const message =
+            `🧪 <b>СТАТИСТИКА ПІСОЧНИЦІ (is_test: true)</b>\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🟢 <b>Доходи:</b> <code>${stats.pIncome.toFixed(2)}</code> грн\n` +
+            `🔴 <b>Чисті витрати:</b> <code>${stats.pExpense.toFixed(2)}</code> грн\n` +
+            `↩️ <b>Повернення (refund):</b> <code>${stats.pRefund.toFixed(2)}</code> грн\n` +
+            `🟡 <b>Збереження (Банка):</b> <code>${stats.pSaving.toFixed(2)}</code> грн\n` +
+            `💳 <b>Картка (тест):</b> <code>${stats.cardBalance.toFixed(2)}</code> грн\n` +
+            `💵 <b>Готівка (тест):</b> <code>${stats.cashBalance.toFixed(2)}</code> грн\n` +
+            `🤝 <b>Мені винні:</b> <code>${stats.currentOweMe.toFixed(2)}</code> грн\n` +
+            `⚠️ <b>Я винен:</b> <code>${stats.currentIOwe.toFixed(2)}</code> грн\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `💰 <b>Тестовий капітал:</b> <code>${stats.totalCapital.toFixed(2)}</code> грн\n` +
+            `<i>Реальна база і /stats не зачеплені. Очистити: /test_clean</i>`;
+        await ctx.replyWithHTML(message);
+    } catch (e) {
+        console.error('💥 Помилка /test_stats:', e);
+        await ctx.reply('❌ Не вдалося прочитати статистику пісочниці.');
+    }
+});
+
+bot.command('test_report', async (ctx) => {
+    const statusMsg = await ctx.reply('🧪 Генерую пробний вечірній AI-звіт по пісочниці...');
+    try {
+        const data = await getDailyReportData({ testOnly: true });
+        let categoriesText = '';
+        for (const [cat, sum] of Object.entries(data.categoryExpenses || {})) {
+            categoriesText += `  • ${escapeHtml(cat)}: <code>${sum.toFixed(2)}</code> грн\n`;
+        }
+
+        const aiRes = await generateDailyAiAnalysis(data, { testOnly: true });
+        const reportMessage =
+            `🧪 <b>ПРОБНИЙ ЗВІТ ПІСОЧНИЦІ</b>\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `🟢 <b>Доходи:</b> +<code>${data.dayIncome.toFixed(2)}</code> грн\n` +
+            `🔴 <b>Чисті витрати:</b> -<code>${data.dayExpense.toFixed(2)}</code> грн\n\n` +
+            `${categoriesText ? `📂 <b>Категорії:</b>\n${categoriesText}\n` : '👌 Тестових витрат немає!\n\n'}` +
+            `💳 <b>Картка (тест):</b> <code>${data.realBalance.toFixed(2)}</code> грн | 💵 <b>Готівка:</b> <code>${data.cashBalance.toFixed(2)}</code> грн\n` +
+            `💰 <b>Капітал (тест):</b> <code>${data.totalCapital.toFixed(2)}</code> грн\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `🤖 <b>AI-Аналітик:</b>\n${cleanAiResponse(aiRes.text)}\n\n` +
+            `🤖 <i>${aiRes.provider}</i>`;
+
+        await ctx.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await ctx.replyWithHTML(reportMessage);
+    } catch (e) {
+        console.error('💥 Помилка /test_report:', e);
+        await ctx.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        await ctx.reply('❌ Не вдалося згенерувати пробний звіт пісочниці.');
+    }
+});
+
+bot.command('test_clean', async (ctx) => {
+    try {
+        const [txRes, draftRes] = await prisma.$transaction([
+            prisma.transaction.deleteMany({ where: { is_test: true } }),
+            prisma.pendingDraft.deleteMany({ where: { is_test: true } })
+        ]);
+        const txCount = txRes?.count ?? 0;
+        const draftCount = draftRes?.count ?? 0;
+        await ctx.replyWithHTML(
+            `🧹 <b>ПІСОЧНИЦЮ ОЧИЩЕНО!</b>\n` +
+            `• Видалено тестових транзакцій: <code>${txCount}</code>\n` +
+            `• Видалено тестових чернеток: <code>${draftCount}</code>\n\n` +
+            `<i>Реальні транзакції (is_test: false) повністю недоторкані.</i>`
+        );
+    } catch (e) {
+        console.error('💥 Помилка /test_clean:', e);
+        await ctx.reply('❌ Не вдалося очистити пісочницю.');
+    }
+});
+
+// ==========================================
 // ↩️ СКАСУВАННЯ ОСТАННЬОЇ ТРАНЗАКЦІЇ АБО ПОВ'ЯЗАНОГО ПАКЕТА
 // ==========================================
 /**
@@ -876,13 +954,16 @@ bot.command('undo', async (ctx) => {
 
         // 1. Якщо остання зміна була Reply-to-Fix (збережено previousState) — відновлюємо оригінал і видаляємо нові записи пакета.
         const draftMeta = lastConfirmedDraft?.previousState;
+        const draftTime = draftMeta?.confirmedAt
+            || (lastConfirmedDraft?.createdAt ? lastConfirmedDraft.createdAt.getTime() : 0);
+        const lastTxTime = lastTx?.createdAt ? lastTx.createdAt.getTime() : 0;
         const matchesDraftBatch = Boolean(
             draftMeta?.original &&
             draftMeta?.appliedBatchId &&
             (
                 (lastTx && lastTx.batchId === draftMeta.appliedBatchId) ||
                 !lastTx ||
-                lastConfirmedDraft.createdAt >= lastTx.createdAt
+                draftTime >= lastTxTime
             )
         );
 
@@ -1929,9 +2010,13 @@ app.post('/monobank/:secret', async (req, res) => {
     const isIncome = item.amount > 0;
     const monoId = item.id;
 
-    if (monoId && monoId.startsWith('test_')) {
+    // 🧪 Пісочниця: monoId починається з test_ + є заголовок X-Test-Mode: true
+    const isTestWebhook = Boolean(monoId && monoId.startsWith('test_'));
+    const isSandboxMode = isTestWebhook && String(req.get('X-Test-Mode') || '').toLowerCase() === 'true';
+    if (isTestWebhook && !isSandboxMode) {
         return res.status(200).send('OK');
     }
+    const testPrefix = isSandboxMode ? '🧪 [TEST] ' : '';
 
     // Monobank вже надсилає item.amount у копійках гривні (UAH), тому просто ділимо на 100
     const amount = amountMinor / 100;
@@ -1973,6 +2058,7 @@ app.post('/monobank/:secret', async (req, res) => {
                         description,
                         workspace: 'Особисте',
                         batchId,
+                        is_test: isSandboxMode,
                         createdAt: eventDate
                     }
                 });
@@ -1988,6 +2074,7 @@ app.post('/monobank/:secret', async (req, res) => {
                             description: `Комісія: ${description}`,
                             workspace: 'Особисте',
                             batchId,
+                            is_test: isSandboxMode,
                             createdAt: eventDate
                         }
                     });
@@ -1998,7 +2085,7 @@ app.post('/monobank/:secret', async (req, res) => {
             res.status(200).send('OK');
             setImmediate(async () => {
                 const cleanDescription = escapeHtml(description);
-                const msg = `🏦 <b>Monobank</b> | Автоматично\n\n` +
+                const msg = `${testPrefix}🏦 <b>Monobank</b> | Автоматично\n\n` +
                             `🏧 <b>Операція:</b> ${escapeHtml(rule.label || 'Зняття готівки (Спліт)')}\n` +
                             `💵 <b>У готівку:</b> <code>${cleanAmount.toFixed(2)}</code> грн (💳 ➔ 💵)\n` +
                             `${commission > 0 ? `💸 <b>Комісія банку:</b> <code>${commission.toFixed(2)}</code> грн\n` : ''}` +
@@ -2032,13 +2119,14 @@ app.post('/monobank/:secret', async (req, res) => {
                     category: 'Переказ',
                     description,
                     workspace: 'Особисте',
+                    is_test: isSandboxMode,
                     createdAt: eventDate
                 }
             });
 
             res.status(200).send('OK');
             setImmediate(async () => {
-                const msg = `📥 <b>Monobank</b> | Вхідний переказ від себе\n\n` +
+                const msg = `${testPrefix}📥 <b>Monobank</b> | Вхідний переказ від себе\n\n` +
                             `💵 <b>Сума:</b> +<code>${amount.toFixed(2)}</code> грн (💳 Картка)\n` +
                             `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>\n\n` +
                             `Обери, що це за кошти:`;
@@ -2075,6 +2163,7 @@ app.post('/monobank/:secret', async (req, res) => {
                     category: rule.category,
                     description,
                     workspace: rule.workspace || 'Особисте',
+                    is_test: isSandboxMode,
                     createdAt: eventDate
                 }
             });
@@ -2087,12 +2176,12 @@ app.post('/monobank/:secret', async (req, res) => {
                     : '🔴';
                 const headerTag = rule.label ? escapeHtml(rule.label) : 'Швидке правило';
                 const hintBlock = rule.hint ? `\n\n${escapeHtml(rule.hint)}` : '';
-                const msg = `🏦 <b>Monobank</b> | ${headerTag}\n\n` +
-                          `📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n` +
-                          `🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n\n` +
-                          `${typeIcon} <b>Сума:</b> <code>${Number(savedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(savedTx)})\n` +
-                          `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>${hintBlock}\n\n` +
-                          `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
+                const msg = `${testPrefix}🏦 <b>Monobank</b> | ${headerTag}\n\n` +
+                            `📦 <b>Простір:</b> ${escapeHtml(savedTx.workspace)}\n` +
+                            `🏷 <b>Категорія:</b> ${escapeHtml(savedTx.category)}\n\n` +
+                            `${typeIcon} <b>Сума:</b> <code>${Number(savedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(savedTx)})\n` +
+                            `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>${hintBlock}\n\n` +
+                            `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
                 try {
                     const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
@@ -2121,6 +2210,7 @@ app.post('/monobank/:secret', async (req, res) => {
                 category: 'Загальне',
                 description,
                 workspace: 'Особисте',
+                is_test: isSandboxMode,
                 createdAt: eventDate
             }
         });
@@ -2161,12 +2251,12 @@ app.post('/monobank/:secret', async (req, res) => {
                 });
                 const cleanDescription = escapeHtml(description);
                 const cleanCategory = escapeHtml(enrichedTx.category);
-                const msg = `🏦 <b>Monobank</b> | Автоматично\n\n` +
-                         `📦 <b>Простір:</b> ${escapeHtml(enrichedTx.workspace)}\n` +
-                         `🏷 <b>Категорія:</b> ${cleanCategory}\n\n` +
-                         `💵 <b>Сума:</b> <code>${Number(enrichedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(enrichedTx)})\n` +
-                         `📝 <b>Опис:</b> <i>${cleanDescription}</i>\n\n` +
-                         `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
+                const msg = `${testPrefix}🏦 <b>Monobank</b> | Автоматично\n\n` +
+                            `📦 <b>Простір:</b> ${escapeHtml(enrichedTx.workspace)}\n` +
+                            `🏷 <b>Категорія:</b> ${cleanCategory}\n\n` +
+                            `💵 <b>Сума:</b> <code>${Number(enrichedTx.amount).toFixed(2)}</code> грн (${formatSourceLabel(enrichedTx)})\n` +
+                            `📝 <b>Опис:</b> <i>${cleanDescription}</i>\n\n` +
+                            `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
 
                 const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                     parse_mode: 'HTML',

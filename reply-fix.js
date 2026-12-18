@@ -474,6 +474,7 @@ async function commitPendingDraft({ draftId, confirmMessageId, runSerializableTr
         const previousState = originalTx
             ? {
                 appliedBatchId: batchId,
+                confirmedAt: Date.now(),
                 wasDeleteOnly: actions.length === 1 && actions[0].op === 'delete',
                 original: {
                     id: originalTx.id,
