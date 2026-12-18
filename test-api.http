@@ -80,3 +80,210 @@ Content-Type: application/json
 ### 6. Отримати ID Чорної картки та назви Банок
 GET https://api.monobank.ua/personal/client-info
 X-Token: {{monoApiToken}}
+
+### ==========================================
+### 🧪 ЖИВА ПІСОЧНИЦЯ v5 (is_test: true — 0 впливу на /stats)
+### ==========================================
+@sandboxUrl = https://finance-bot-v24m.onrender.com
+@monoSecret = {{$dotenv MONO_SECRET}}
+@cardAccId = {{$dotenv MONO_CARD_ACCOUNT_ID}}
+
+### S1. Дубль із рахунку Банки (має тихо повернути 200 OK і НІЧОГО не слати в ТГ)
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "fake_jar_account_id",
+    "statementItem": {
+      "id": "test_v5_jar_dup_1",
+      "time": {{$timestamp}},
+      "description": "З Чорної картки",
+      "mcc": 4829,
+      "amount": 100000,
+      "operationAmount": 100000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 500000,
+      "hold": false
+    }
+  }
+}
+
+### S2. Поповнення СВОЄЇ Банки (без AI -> saving)
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_own_jar_in_1",
+      "time": {{$timestamp}},
+      "description": "Поповнення «Подушка безпеки»",
+      "mcc": 4829,
+      "amount": -100000,
+      "operationAmount": -100000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 400000,
+      "hold": false
+    }
+  }
+}
+
+### S3. Донат на ЧУЖУ Банку (має піти у витрати, а НЕ в saving)
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_foreign_jar_1",
+      "time": {{$timestamp}},
+      "description": "Поповнення банки «На дрони ЗСУ»",
+      "mcc": 4829,
+      "amount": -30000,
+      "operationAmount": -30000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 370000,
+      "hold": false
+    }
+  }
+}
+
+### S4. Вхідний NovaPay «Від: Prystupa Vadym» (має дати 3 кнопки без AI!)
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_self_1",
+      "time": {{$timestamp}},
+      "description": "Від: Prystupa Vadym",
+      "mcc": 4829,
+      "amount": 500000,
+      "operationAmount": 500000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 870000,
+      "hold": false
+    }
+  }
+}
+
+### S5. Авто-повернення «Скасування. Google» (має стати refund без AI)
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_cancel_1",
+      "time": {{$timestamp}},
+      "description": "Скасування. Google",
+      "mcc": 5734,
+      "amount": 4355,
+      "operationAmount": 4355,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 874355,
+      "hold": false
+    }
+  }
+}
+
+### S6. Наложка Нова пошта 1777.78 (після приходу зроби Reply: "куртка 1650, решта доставка")
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_np_cod_1",
+      "time": {{$timestamp}},
+      "description": "Нова пошта",
+      "mcc": 4215,
+      "amount": -177778,
+      "operationAmount": -177778,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 696577,
+      "hold": false
+    }
+  }
+}
+
+### S7. Піца -400 (після приходу зроби Reply: "це на двох, Діана віддала 200 готівкою")
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_pizza_1",
+      "time": {{$timestamp}},
+      "description": "IQ Pizza",
+      "mcc": 5812,
+      "amount": -40000,
+      "operationAmount": -40000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 656577,
+      "hold": false
+    }
+  }
+}
+
+### S8. Мамина посилка на маску картки -400 (зроби Reply: "оплатив мамину посилку, вона дала 500 налом")
+POST {{sandboxUrl}}/monobank/{{monoSecret}}
+Content-Type: application/json
+X-Test-Mode: true
+
+{
+  "type": "StatementItem",
+  "data": {
+    "account": "{{cardAccId}}",
+    "statementItem": {
+      "id": "test_v5_parcel_1",
+      "time": {{$timestamp}},
+      "description": "516874******8799",
+      "mcc": 4829,
+      "amount": -40000,
+      "operationAmount": -40000,
+      "currencyCode": 980,
+      "commissionRate": 0,
+      "cashbackAmount": 0,
+      "balance": 616577,
+      "hold": false
+    }
+  }
+}

@@ -1324,6 +1324,25 @@ bot.action(/^edit_(\d+)$/, async (ctx) => {
 });
 
 /**
+ * ✏️ Запускає повноцінний v5 Reply-to-Fix + Diff-Preview по кліку на кнопку.
+ */
+bot.action(/^fix_(\d+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const txId = parseInt(ctx.match[1], 10);
+    const userId = ctx.from.id;
+
+    userStates[userId] = {
+        isFixing: true,
+        txId
+    };
+
+    await ctx.reply(
+        '✍️ Напиши, що змінити або як розбити цю транзакцію (наприклад: <i>"куртка 1650, решта доставка"</i> або <i>"на двох, повернули 200 готівкою"</i>):',
+        { parse_mode: 'HTML' }
+    );
+});
+
+/**
  * 🔄 Обробляє вибір для вхідного самопереказу (Від: Prystupa Vadym / термінал).
  */
 bot.action(/^self_tx_(income|cash|refund)_(\d+)$/, async (ctx) => {
@@ -1799,6 +1818,48 @@ bot.on('text', async (ctx) => {
         }
     }
 
+// 3.2. СТАН: Кнопка "Виправити / Спліт" (повноцінний v5 Reply-to-Fix + Diff-Preview)
+    if (userStates[userId] && userStates[userId].isFixing) {
+        const txId = userStates[userId].txId;
+        delete userStates[userId];
+
+        const targetTx = await prisma.transaction.findUnique({ where: { id: txId } });
+        if (!targetTx || targetTx.is_deleted) {
+            return await ctx.reply('❌ Цю транзакцію вже видалено або не знайдено.');
+        }
+        if (LOCKED_ORIGINAL_TYPES.has(targetTx.type)) {
+            return await ctx.reply('⚠️ Початкові залишки не змінюються — скористайся /setbalance або /setsavings.');
+        }
+
+        await ctx.sendChatAction('typing').catch(() => {});
+        try {
+            const plan = await planReplyFix({
+                originalTx: targetTx,
+                previousActions: null,
+                userReply: userText,
+                parseAmount
+            });
+
+            if (!plan.ok) {
+                return await ctx.reply(`⚠️ Не вдалося розкласти уточнення: ${plan.error}. Спробуй переформулювати.`);
+            }
+
+            await createOrUpdateDraftPreview({
+                ctx,
+                existingDraft: null,
+                originalTx: targetTx,
+                actions: plan.actions,
+                explanation: plan.explanation,
+                isTest: targetTx.is_test,
+                escapeHtml
+            });
+            return;
+        } catch (e) {
+            console.error('💥 Помилка fix-кнопки (Reply-to-Fix):', e);
+            return await ctx.reply('❌ Не вдалося побудувати план змін (сервери AI тимчасово недоступні).');
+        }
+    }
+
 // 💬 3.5. REPLY-TO-FIX: корекція існуючої транзакції або уточнення активної чернетки Preview.
     const replyToMsgId = ctx.message.reply_to_message?.message_id;
     if (replyToMsgId) {
@@ -2093,7 +2154,7 @@ app.post('/monobank/:secret', async (req, res) => {
                 try {
                     const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
-                        ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Уточнити', `edit_${savedTx.id}`)]])
+                        ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${savedTx.id}`)]])
                     });
                     if (sentMsg?.message_id) {
                         await prisma.transaction.update({
@@ -2185,7 +2246,7 @@ app.post('/monobank/:secret', async (req, res) => {
                 try {
                     const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
-                        ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Уточнити', `edit_${savedTx.id}`)]])
+                        ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${savedTx.id}`)]])
                     });
                     if (sentMsg?.message_id) {
                         await prisma.transaction.update({
@@ -2260,7 +2321,7 @@ app.post('/monobank/:secret', async (req, res) => {
 
                 const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
                     parse_mode: 'HTML',
-                    ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Уточнити', `edit_${enrichedTx.id}`)]])
+                    ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${enrichedTx.id}`)]])
                 });
                 if (sentMsg?.message_id) {
                     await prisma.transaction.update({
