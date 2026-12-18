@@ -9,18 +9,40 @@ datasource db {
 }
 
 model Transaction {
-  id          Int      @id @default(autoincrement())
-  type        String   // "income", "expense" або "saving"
-  amount      Decimal  @db.Decimal(20, 2)
-  category    String   
-  description String?  
-  workspace   String   @default("Особисте") // "Особисте" або "Проєкт"
-  createdAt   DateTime @default(now())
-  monoId      String?  @unique // унікальний ідентифікатор транзакції з Mono API
-  source      String?  @default("card") // 'card' або 'cash' (звідки)
-  toSource    String?  // 'card' або 'cash' (куди, використовується тільки для type: 'transfer'
-  is_deleted  Boolean  @default(false)
-  batchId     String?  // для групування транзакцій
+  id                Int      @id @default(autoincrement())
+  type              String   // "income", "expense", "transfer", "refund", "saving", "withdraw_saving", "i_owe", "take_debt", "pay_debt", "owe_me", "get_debt", "init_balance", "init_saving"
+  amount            Decimal  @db.Decimal(20, 2)
+  category          String
+  description       String?
+  workspace         String   @default("Особисте") // "Особисте" або "Проєкт"
+  createdAt         DateTime @default(now())
+  monoId            String?  @unique // унікальний ідентифікатор транзакції з Mono API
+  source            String?  @default("card") // 'card' або 'cash' (звідки)
+  toSource          String?  // 'card' або 'cash' (куди, використовується тільки для type: 'transfer')
+  is_deleted        Boolean  @default(false)
+  batchId           String?  // для групування транзакцій
+  telegramMessageId Int?     // ID повідомлення бота в Telegram для пошуку по Reply
+  is_test           Boolean  @default(false) // ізоляція тестових прогонів у пісочниці
+
+  @@index([telegramMessageId])
+  @@index([batchId])
+  @@index([is_deleted, is_test])
+}
+
+model PendingDraft {
+  id               String   @id @default(uuid())
+  chatId           BigInt
+  previewMessageId Int?
+  originalTxId     Int?
+  previousState    Json?    // знімок оригінальної транзакції до змін (для безпечного /undo)
+  proposedActions  Json     // масив запланованих дій: create / update / delete
+  status           String   @default("PENDING") // PENDING | CONFIRMED | CANCELLED
+  is_test          Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  @@index([previewMessageId, status])
+  @@index([chatId, status])
+  @@index([is_test])
 }
 
 model ChatHistory {
@@ -31,10 +53,9 @@ model ChatHistory {
   createdAt DateTime @default(now())
 }
 
-model ReportQueue{
-  id       Int      @id @default(autoincrement())
-  prompt   String
+model ReportQueue {
+  id        Int      @id @default(autoincrement())
+  prompt    String
   status    String   @default("PENDING")
   createdAt DateTime @default(now())
 }
-
