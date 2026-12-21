@@ -1,67 +1,72 @@
 const { generateTextWithFallback, GEMINI_REPORT_TIMEOUT_MS } = require('./fallback-ai');
 
 // ==========================================
-// 🧾 ФОРМУВАННЯ МІСЯЧНОГО ФІНАНСОВОГО АУДИТУ
+// 🧾 ФОРМУВАННЯ ЧЕСНОГО МІСЯЧНОГО ВЕРДИКТУ (CFO)
 // ==========================================
 /**
- * 🧾 Готує запит на місячний аудит і розбирає структуровану відповідь ШІ.
- * @param {object} analyticsData — показники місяця, категорії витрат і ознака першого місяця.
- * @returns {Promise<{success: boolean, audit?: object, provider?: string, error?: string}>}
+ * 🧾 Готує стислий, об'єктивний вердикт (і за потреби — 1 критичний фокус) на основі реальних метрик.
+ * @param {object} analyticsData — результат getMonthlyAnalyticsData().
+ * @returns {Promise<{success: boolean, audit?: {verdict: string, focus: string|null}, provider?: string, error?: string}>}
  */
 async function generateMonthlyAudit(analyticsData) {
-    const { metrics, topCategories, isFirstMonth } = analyticsData;
+    const { metrics, topCategories, isFirstMonth, rating, facts, focusIssue, period } = analyticsData;
 
-    const categoriesSummary = topCategories.map((c, i) => {
-        const trend = c.diffPercentage !== null
-            ? `(зміна: ${c.diff > 0 ? '+' : ''}${c.diff.toFixed(2)} грн, ${c.diffPercentage}%)`
-            : '(нова категорія)';
-        return `${i + 1}. ${c.category}: ${c.amount.toFixed(2)} грн ${trend}`;
+    const categoriesSummary = topCategories.slice(0, 7).map((c, i) => {
+        const trend = !isFirstMonth && c.diffPercentage !== null
+            ? `, зміна до ${period.prevMonthNameGenitive}: ${c.diff > 0 ? '+' : ''}${c.diff.toFixed(2)} грн (${c.diffPercentage}%)`
+            : '';
+        return `${i + 1}. ${c.category}: ${c.amount.toFixed(2)} грн (${c.sharePct}%, ${c.count} чек.${trend})`;
     }).join('\n');
 
+    const factsLines = [];
+    if (facts?.largestExpense) {
+        factsLines.push(`- Найбільший чек: ${facts.largestExpense.amount.toFixed(2)} грн (${facts.largestExpense.category}, ${facts.largestExpense.pct}% витрат)`);
+    }
+    if (!isFirstMonth && facts?.biggestJump) {
+        factsLines.push(`- Головний стрибок: ${facts.biggestJump.category} (+${facts.biggestJump.diff.toFixed(2)} грн, ${facts.biggestJump.count} чек.)`);
+    } else if (facts?.mostFrequentCategory) {
+        factsLines.push(`- Найчастіша категорія: ${facts.mostFrequentCategory.category} (${facts.mostFrequentCategory.count} чек., середній ${facts.mostFrequentCategory.avgCheck.toFixed(2)} грн)`);
+    }
+
     const monthContextNote = isFirstMonth
-        ? '⚠️ КОНТЕКСТ: Це ПЕРШИЙ місяць використання бота користувачем. Даних за минулий місяць НЕМАЄ. Не описуй тренди порівняно з минулим місяцем і не вигадуй порівнянь, оцінюй тільки поточні цифри.'
-        : 'КОНТЕКСТ: Є дані за минулий місяць. Зверни увагу на зміни витрат (тренди) у категоріях.';
+        ? 'Це ПЕРШИЙ місяць обліку — даних за минулий місяць немає, не вигадуй порівнянь.'
+        : `Є дані за минулий місяць (${period.prevMonthNameGenitive}) — можеш спиратися на реальну динаміку.`;
 
-    const priorRefundNote = metrics.priorMonthRefunds > 0
-        ? `- Повернення за покупки минулих місяців (окремо, не є доходом): ${metrics.priorMonthRefunds.toFixed(2)} грн\n`
-        : '';
+    const focusBlock = focusIssue
+        ? `CRITICAL_FOCUS (спрацював тригер ${focusIssue.code}): ${focusIssue.summary}`
+        : 'CRITICAL_FOCUS: null (місяць без критичних перекосів — поле "focus" ОБОВ\'ЯЗКОВО має бути null).';
 
-    const prompt = `Ти — жорсткий, саркастичний, але конструктивний фінансовий аудитор у стилі популярного YouTube-каналу "Кнопка Аліна".
-Твоє завдання — проаналізувати місячний фінансовий звіт користувача та надати жорсткий, тверезий, але корисний аудит.
+    const prompt = `Ти — суворий, але справедливий особистий фінансовий директор (CFO).
+Твоє завдання — дати короткий, об'єктивний підсумок місяця без «прожарки заради прожарки», без води та без банальних порад.
 
-${monthContextNote}
-ВАЖЛИВО ПРО ДАНІ: Усі витрати нижче — це вже ЧИСТІ (нетто) витрати користувача після віднімання сплітів/компенсацій (refund) і без урахування переказів між власними рахунками (transfer).
+ПРАВИЛА:
+- Звертайся на «ти» в чоловічому роді, пиши українською мовою, сухо, точно й по справі.
+- ${monthContextNote}
+- Усі витрати нижче — чисті (нетто, після віднімання повернень/сплітів і без переказів між власними рахунками).
+- Оцінка місяця ВЖЕ розрахована математично (${rating !== null ? `${rating}/10` : 'не виставляється, бо доходів ще 0'}). Твій вердикт має відповідати реальній картині: якщо місяць сильний — прямо це визнай; якщо слабкий — прямо назви причину.
+- ЗАБОРОНЕНО вигадувати шаблонні поради на кшталт «відкрий ощадний рахунок», «розбий категорію Інше на підкатегорії», «ходь пішки» або «відкладай 10%».
+- НЕ повторюй без потреби весь список цифр, які користувач і так бачить у дашборді вище.
 
-ТОН ТА СТИЛЬ:
-- Прямолінійний, із сарказмом, емоційний, молодіжний сленг.
-- Дозволяється доречний жорсткий гумор та гострі вислови (наприклад: "протопив у грубці", "клініка", "дупа", "фінансове харакірі"), якщо цифри погані.
-- Якщо людина має борги, але витрачає на Кафе та ресторани, Розваги чи Підписки — рознеси це в тріски.
-- Якщо людина віддає борги або заощаджує — похвали за інстинкт самозбереження, але не давай розслаблятися.
-
-ФІНАНСОВИЙ ЗВІТ ЗА МІСЯЦЬ:
+ДАНІ МІСЯЦЯ (${period.monthName} ${period.year}):
 - Доходи: ${metrics.income.toFixed(2)} грн
-- Чисті витрати: ${metrics.expense.toFixed(2)} грн
-${priorRefundNote}- Чиста дельта: ${metrics.delta.toFixed(2)} грн
-- Заощаджено за місяць: ${metrics.savings.toFixed(2)} грн
-- Мені винні (актив): ${metrics.debtToMe.toFixed(2)} грн
-- Мій борг (пасив): ${metrics.myDebt.toFixed(2)} грн
-- Чистий капітал (активи мінус борги): ${metrics.totalCapital.toFixed(2)} грн
-
-ТОП-10 КАТЕГОРІЙ ВИТРАТ:
+- Чисті витрати: ${metrics.expense.toFixed(2)} грн${metrics.expenseSharePct !== null ? ` (${metrics.expenseSharePct}% від доходу)` : ''}
+- Баланс місяця (дельта): ${metrics.delta.toFixed(2)} грн${metrics.savingsRatePct !== null ? ` (норма заощаджень: ${metrics.savingsRatePct}%)` : ''}
+- Збереження (Банка): ${metrics.totalSavings.toFixed(2)} грн (зміна за місяць: ${metrics.netSavingsMonth >= 0 ? '+' : ''}${metrics.netSavingsMonth.toFixed(2)} грн)
+- Чистий капітал: ${metrics.totalCapital.toFixed(2)} грн
+- Активні борги: я винен ${metrics.myDebt.toFixed(2)} грн | мені винні ${metrics.debtToMe.toFixed(2)} грн
+${metrics.priorMonthRefunds > 0 ? `- Повернення за минулі місяці (не дохід): ${metrics.priorMonthRefunds.toFixed(2)} грн\n` : ''}
+ТОП-КАТЕГОРІЇ:
 ${categoriesSummary || 'Витрат немає'}
 
-ВИМОГИ ДО ФОРМАТУ ВІДПОВІДІ (ЖОРСТКИЙ JSON):
-Поверни ВИНЯТКОВО JSON-об'єкт без markdown-блоків (без \`\`\`json) за такою схемою:
+ФАКТИ З ТРАНЗАКЦІЙ:
+${factsLines.join('\n') || 'Немає витрат'}
+
+${focusBlock}
+
+ФОРМАТ ВІДПОВІДІ — ВИНЯТКОВО JSON без markdown-обгорток:
 {
-  "rating": number (від 1 до 10, де 10 — Баффет плаче, 1 — картонка під мостом),
-  "verdict": "короткий точний діагноз-заголовок (1 речення)",
-  "roast_section": "детальний рознос витрат, топ-категорій, боргів та зайвих звичок",
-  "praise_section": "похвала за позитивні зрушення (якщо їх немає, напиши що хвалити ні за що)",
-  "action_plan": [
-    "конкретний крок 1 на наступний місяць",
-    "конкретний крок 2",
-    "конкретний крок 3"
-  ]
+  "verdict": "1–2 короткі, влучні речення: чесний підсумок місяця по суті",
+  "focus": ${focusIssue ? '"1–2 конкретні речення про вказану критичну проблему та її вплив на бюджет — без води і банальщини"' : 'null'}
 }`;
 
     try {
@@ -78,8 +83,22 @@ ${categoriesSummary || 'Витрат немає'}
             cleanText = cleanText.substring(firstBrace, lastBrace + 1);
         }
 
-        const auditJson = JSON.parse(cleanText);
-        return { success: true, audit: auditJson, provider };
+        const parsed = JSON.parse(cleanText);
+        const verdict = typeof parsed?.verdict === 'string' ? parsed.verdict.trim() : '';
+        if (!verdict) {
+            throw new Error('Порожній вердикт у відповіді AI');
+        }
+
+        // Жорстка гарантія: якщо тригер у коді не спрацював, блок «Фокус» ніколи не виводиться.
+        const focus = focusIssue && typeof parsed?.focus === 'string' && parsed.focus.trim()
+            ? parsed.focus.trim()
+            : null;
+
+        return {
+            success: true,
+            audit: { verdict, focus },
+            provider
+        };
     } catch (e) {
         console.error('❌ Помилка генерації AI-аудиту:', e);
         return { success: false, error: e.message };

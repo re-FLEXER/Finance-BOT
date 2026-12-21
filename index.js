@@ -507,7 +507,7 @@ const helpMessage = `
 
 📊 <b>Основи та Статистика:</b>
 • /stats — Переглянути фінансову статистику та реальний залишок.
-• /monthly — 🔥 <b>Фінансовий аудит за місяць</b> (Прожарка від AI у стилі Кнопка Аліна + ТОП-10 категорій + план дій).
+• /monthly — 📊 <b>Фінансовий підсумок за місяць</b> (чесна оцінка, топ-категорії, факти та вердикт CFO).
 • /export — 📥 <b>Експорт транзакцій у CSV</b> (Excel / Google Таблиці).
 • /setbalance <code>&lt;сума&gt;</code> — Встановити початковий залишок (точка відліку на картці).
 • /sync <code>&lt;сума&gt;</code> — <b>Синхронізувати баланс</b>. Вирівнює баланс бота з реальною карткою.
@@ -1440,17 +1440,33 @@ bot.action(/^draft_(ok|no)_(.+)$/, async (ctx) => {
  * @param {boolean} [isAuto=false] — чи сформовано звіт автоматично за розкладом.
  * @returns {Promise<void>} Завершується після надсилання аудиту або повідомлення про помилку.
  */
+/**
+ * 🧾 Коректне відмінювання слова «чек» (1 чек, 2 чеки, 5 чеків).
+ * @param {number} count — кількість чеків.
+ * @returns {string}
+ */
+function formatChecksCount(count) {
+    const abs = Math.abs(count) % 100;
+    const last = abs % 10;
+    if (abs >= 11 && abs <= 19) return `${count} чеків`;
+    if (last === 1) return `${count} чек`;
+    if (last >= 2 && last <= 4) return `${count} чеки`;
+    return `${count} чеків`;
+}
+
+/**
+ * 📊 Збирає місячні показники, формує суворий CFO-підсумок і надсилає звіт у Telegram.
+ * @param {number|string} chatId — ідентифікатор чату для звіту.
+ * @param {boolean} [isAuto=false] — чи сформовано звіт автоматично за розкладом.
+ * @returns {Promise<void>}
+ */
 async function runAndSendMonthlyAudit(chatId, isAuto = false) {
+    const loadingMonthName = MONTHS_GENITIVE[new Date().getMonth()];
     let loadingMsg = null;
     if (!isAuto) {
-        loadingMsg = await bot.telegram.sendMessage(chatId, 
-            `💼 <b>ВИКЛИКАЮ ФІНАНСОВОГО АУДИТОРА...</b>\n` +
-            `━━━━━━━━━━━━━━━━━━━\n` +
-            `📊 Збираю дані про ваші статки, доходи та борги...\n` +
-            `🔍 Шукаю "пожирачів" бюджету серед ТОП-10 категорій...\n` +
-            `🧠 Готую жорсткий аналіз та "прожарку"...\n\n` +
-            `<i>Зачекайте 10-15 секунд, аудитор вивчає ваші чеки ⏳</i>`, 
-            { parse_mode: 'HTML' }
+        loadingMsg = await bot.telegram.sendMessage(
+            chatId,
+            `📊 Формую фінансовий підсумок ${loadingMonthName}...`
         );
     }
 
@@ -1459,79 +1475,109 @@ async function runAndSendMonthlyAudit(chatId, isAuto = false) {
 
         if (analytics.metrics.income === 0 && analytics.metrics.expense === 0) {
             if (loadingMsg) await bot.telegram.deleteMessage(chatId, loadingMsg.message_id).catch(() => {});
-            return await bot.telegram.sendMessage(chatId, '📊 У цьому місяці ще немає жодної зафіксованої транзакції. Почни вести бюджет, а потім приходь за аудитом!');
+            return await bot.telegram.sendMessage(chatId, '📊 У цьому місяці ще немає жодної зафіксованої транзакції.');
         }
 
         const aiResult = await generateMonthlyAudit(analytics);
         const m = analytics.metrics;
-        const deltaIcon = m.delta >= 0 ? '🟢' : '🔴';
+        const p = analytics.period;
+        const f = analytics.facts;
 
-        let top10Text = '';
-        analytics.topCategories.forEach((c, i) => {
-            const trendText = c.diffPercentage !== null 
-                ? ` <i>(${c.diff > 0 ? '+' : ''}${c.diff.toFixed(2)} грн)</i>`
+        const ratingBadge = analytics.rating !== null
+            ? ` <i>(Оцінка: <b>${analytics.rating}/10</b>)</i>`
+            : '';
+        const autoPrefix = isAuto ? 'Автозвіт · ' : '';
+        const deltaSign = m.delta > 0 ? '+' : '';
+        const netSavingSign = m.netSavingsMonth > 0 ? '+' : '';
+        const expenseSharePart = m.expenseSharePct !== null
+            ? ` <i>(${m.expenseSharePct}% від доходу)</i>`
+            : '';
+        const savingsRatePart = m.savingsRatePct !== null
+            ? ` <i>(норма заощаджень: ${m.savingsRatePct}%)</i>`
+            : '';
+
+        const visibleCategories = analytics.topCategories.slice(0, 5);
+        const hiddenCategories = analytics.topCategories.slice(5);
+        const catLines = visibleCategories.map((c, i) => {
+            const trendPart = (!analytics.isFirstMonth && c.prevAmount > 0 && c.diff !== 0)
+                ? ` | ${c.diff > 0 ? '+' : '−'}${formatMoney(Math.abs(c.diff))} грн`
                 : '';
-            top10Text += `   ${i + 1}. <b>${escapeHtml(c.category)}</b>: <code>${c.amount.toFixed(2)}</code> грн${trendText}\n`;
+            return `  ${i + 1}. ${escapeHtml(c.category)}: <code>${formatMoney(c.amount)}</code> грн <i>(${c.sharePct}%${trendPart})</i>`;
         });
+        if (hiddenCategories.length > 0) {
+            const hiddenSum = hiddenCategories.reduce((sum, c) => sum + c.amount, 0);
+            catLines.push(`  <i>… та ще ${hiddenCategories.length} кат. на ${formatMoney(hiddenSum)} грн</i>`);
+        }
 
-        let responseMessage = '';
+        const factLines = [];
+        if (f.largestExpense) {
+            factLines.push(
+                `• <b>Найбільший чек:</b> <code>${formatMoney(f.largestExpense.amount)}</code> грн — ${escapeHtml(f.largestExpense.category)} <i>(${f.largestExpense.pct}% витрат місяця)</i>`
+            );
+        }
+        if (!analytics.isFirstMonth && f.biggestJump) {
+            factLines.push(
+                `• <b>Головний стрибок:</b> ${escapeHtml(f.biggestJump.category)} <code>+${formatMoney(f.biggestJump.diff)}</code> грн до ${p.prevMonthNameGenitive} <i>(${formatChecksCount(f.biggestJump.count)}, середній <code>${formatMoney(f.biggestJump.avgCheck)}</code> грн)</i>`
+            );
+        } else if (f.mostFrequentCategory) {
+            factLines.push(
+                `• <b>Найчастіша категорія:</b> ${escapeHtml(f.mostFrequentCategory.category)} — <code>${formatChecksCount(f.mostFrequentCategory.count)}</code> <i>(середній <code>${formatMoney(f.mostFrequentCategory.avgCheck)}</code> грн)</i>`
+            );
+        }
+
+        const lines = [
+            `📅 <b>${autoPrefix}Фінансовий підсумок — ${p.monthName} ${p.year}</b>${ratingBadge}`,
+            '',
+            `🟢 <b>Доходи:</b> <code>${formatMoney(m.income)}</code> грн`,
+            `🔴 <b>Витрати:</b> <code>${formatMoney(m.expense)}</code> грн${expenseSharePart}`,
+            `⚖️ <b>Баланс місяця:</b> <code>${deltaSign}${formatMoney(m.delta)}</code> грн${savingsRatePart}`
+        ];
+
+        if (m.priorMonthRefunds > 0) {
+            lines.push(`↩️ <b>Повернення за минулі місяці:</b> +<code>${formatMoney(m.priorMonthRefunds)}</code> грн`);
+        }
+
+        lines.push(
+            '',
+            `💳 <b>Картка:</b> <code>${formatMoney(m.cardBalance)}</code> грн | 💵 <b>Готівка:</b> <code>${formatMoney(m.cashBalance)}</code> грн`,
+            `🟡 <b>Збереження:</b> <code>${formatMoney(m.totalSavings)}</code> грн <i>(${netSavingSign}${formatMoney(m.netSavingsMonth)} за місяць)</i>`,
+            `💰 <b>Чистий капітал:</b> <code>${formatMoney(m.totalCapital)}</code> грн`
+        );
+
+        if (m.debtToMe > 0) {
+            lines.push(`🤝 <b>Мені винні:</b> <code>${formatMoney(m.debtToMe)}</code> грн`);
+        }
+        if (m.myDebt > 0) {
+            lines.push(`⚠️ <b>Я винен:</b> <code>${formatMoney(m.myDebt)}</code> грн`);
+        }
+
+        if (catLines.length > 0) {
+            lines.push('', '📂 <b>Топ-категорії:</b>', ...catLines);
+        }
+
+        if (factLines.length > 0) {
+            lines.push('', '🔍 <b>Факти місяця:</b>', ...factLines);
+        }
 
         if (aiResult.success) {
-            const audit = aiResult.audit;
-            const rating = Number(audit.rating) || 5;
-
-            let headerBadge = '⚠️ <b>Є ПИТАННЯ ДО БЮДЖЕТУ</b>';
-            if (rating <= 3) headerBadge = '🚨 <b>ФІНАНСОВА КАТАСТРОФА</b>';
-            if (rating >= 8) headerBadge = '👑 <b>ВОВК З УОЛЛ-СТРІТ</b>';
-
-            let actionPlanText = '';
-            if (Array.isArray(audit.action_plan)) {
-                audit.action_plan.forEach(step => {
-                    actionPlanText += `🔹 ${escapeHtml(step)}\n`;
-                });
+            lines.push('', `🗣 <b>Вердикт:</b>`, `<i>${escapeHtml(aiResult.audit.verdict)}</i>`);
+            if (aiResult.audit.focus) {
+                lines.push('', `⚠️ <b>Фокус:</b>`, escapeHtml(aiResult.audit.focus));
             }
-
-            const autoHeader = isAuto ? `📅 <b>АВТОМАТИЧНИЙ ЗВІТ ЗА МІСЯЦЬ</b>\n` : '';
-
-            responseMessage = 
-                `${autoHeader}${headerBadge} (Оцінка: <b>${rating}/10</b>)\n` +
-                `━━━━━━━━━━━━━━━━━━━\n\n` +
-                `📊 <b>ЦИФРИ МІСЯЦЯ:</b>\n` +
-                `🟢 Доходи: <code>${m.income.toFixed(2)}</code> грн\n` +
-                `🔴 Витрати: <code>${m.expense.toFixed(2)}</code> грн\n` +
-                `${deltaIcon} Дельта: <code>${m.delta.toFixed(2)}</code> грн\n` +
-                `💰 Загальний капітал: <code>${m.totalCapital.toFixed(2)}</code> грн\n` +
-                `🏦 Заощаджено: <code>${m.savings.toFixed(2)}</code> грн\n` +
-                `🤝 Мені винні: <code>${m.debtToMe.toFixed(2)}</code> грн\n` +
-                `⚠️ Мій борг: <code>${m.myDebt.toFixed(2)}</code> грн\n\n` +
-                `🏆 <b>ТОП-10 ПОЖИРАЧІВ ВИТРАТ:</b>\n${top10Text}\n` +
-                `🗣 <b>ВЕРДИКТ АУДИТОРА:</b>\n<i>"${escapeHtml(audit.verdict)}"</i>\n\n` +
-                `🧨 <b>ПРОЖАРКА:</b>\n${escapeHtml(audit.roast_section)}\n\n` +
-                `🤝 <b>ЩО ХОРОШОГО:</b>\n${escapeHtml(audit.praise_section)}\n\n` +
-                `📝 <b>ПЛАН ДІЙ НА НАСТУПНИЙ МІСЯЦЬ:</b>\n${actionPlanText}\n` +
-                `🤖 <i>Аудит згенеровано через: ${aiResult.provider}</i>`;
+            lines.push('', `🤖 <i>${escapeHtml(aiResult.provider)}</i>`);
         } else {
-            responseMessage = 
-                `📊 <b>ЗВІТ ЗА МІСЯЦЬ (СУХІ ЦИФРИ)</b>\n` +
-                `━━━━━━━━━━━━━━━━━━━\n\n` +
-                `🟢 Доходи: <code>${m.income.toFixed(2)}</code> грн\n` +
-                `🔴 Витрати: <code>${m.expense.toFixed(2)}</code> грн\n` +
-                `${deltaIcon} Дельта: <code>${m.delta.toFixed(2)}</code> грн\n` +
-                `💰 Загальний капітал: <code>${m.totalCapital.toFixed(2)}</code> грн\n` +
-                `🤝 Мені винні: <code>${m.debtToMe.toFixed(2)}</code> грн\n` +
-                `⚠️ Борг: <code>${m.myDebt.toFixed(2)}</code> грн\n\n` +
-                `🏆 <b>ТОП-10 ПОЖИРАЧІВ ВИТРАТ:</b>\n${top10Text}\n` +
-                `⚠️ <i>AI-Аудитор тимчасово недоступний, але цифри пораховано точно.</i>`;
+            lines.push('', '⚠️ <i>AI-вердикт тимчасово недоступний, але всі цифри та оцінку пораховано точно.</i>');
         }
+
+        const responseMessage = lines.join('\n');
 
         if (loadingMsg) await bot.telegram.deleteMessage(chatId, loadingMsg.message_id).catch(() => {});
         await bot.telegram.sendMessage(chatId, responseMessage, { parse_mode: 'HTML' });
         await saveChatMessage(chatId, 'model', responseMessage);
-
     } catch (e) {
         console.error('💥 Помилка виконання місячного аудиту:', e);
         if (loadingMsg) await bot.telegram.deleteMessage(chatId, loadingMsg.message_id).catch(() => {});
-        await bot.telegram.sendMessage(chatId, '❌ Сталася помилка під час формування місячного аудиту.');
+        await bot.telegram.sendMessage(chatId, '❌ Сталася помилка під час формування місячного підсумку.');
     }
 }
 
@@ -2686,7 +2732,7 @@ app.listen(PORT, async () => {
             { command: 'withdraw', description: '🏦 Зняти кошти зі збережень (з Банки на картку)' },
             { command: 'undo', description: '🔄 Скасувати останню операцію (Ctrl+Z)' },
             { command: 'advice', description: '🎩 Режим AI-Радника (планування та поради)' },
-            { command: 'monthly', description: '🔥 Глибокий AI-аудит за місяць' },
+            { command: 'monthly', description: '📊 Фінансовий підсумок за місяць' },
             { command: 'export', description: '📥 Експорт транзакцій у CSV (Excel)' },
             { command: 'setsavings', description: '🟡 Встановити суму збережень' },
             { command: 'setbalance', description: '💵 Встановити початковий залишок' },
