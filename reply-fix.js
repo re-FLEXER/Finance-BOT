@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const inFlightDrafts = new Set();
 const { Markup } = require('telegraf');
 const { prisma } = require('./stats-engine');
 const { generateTextWithFallback } = require('./fallback-ai');
@@ -447,117 +448,144 @@ async function createOrUpdateDraftPreview({
  * ✅ Атомарно застосовує підтверджену чернетку (draft_ok_<id>) через Serializable транзакцію.
  */
 async function commitPendingDraft({ draftId, confirmMessageId, runSerializableTransaction, parseAmount }) {
-    return runSerializableTransaction(async (tx) => {
-        const draft = await tx.pendingDraft.findUnique({ where: { id: draftId } });
-        if (!draft) return { ok: false, reason: 'not_found' };
-        if (draft.status !== 'PENDING') return { ok: false, reason: 'already_processed', status: draft.status };
+    if (inFlightDrafts.has(draftId)) {
+        return { ok: false, reason: 'already_processed', status: 'PROCESSING' };
+    }
+    inFlightDrafts.add(draftId);
 
-        let originalTx = null;
-        if (draft.originalTxId) {
-            originalTx = await tx.transaction.findUnique({ where: { id: draft.originalTxId } });
-            if (!originalTx || originalTx.is_deleted) {
-                await tx.pendingDraft.update({ where: { id: draft.id }, data: { status: 'CANCELLED' } });
-                return { ok: false, reason: 'original_missing' };
+    try {
+        return await runSerializableTransaction(async (tx) => {
+            const claimed = await tx.pendingDraft.updateMany({
+                where: { id: draftId, status: 'PENDING' },
+                data: { status: 'CONFIRMED' }
+            });
+            if (claimed.count === 0) {
+                const existing = await tx.pendingDraft.findUnique({ where: { id: draftId } });
+                if (!existing) return { ok: false, reason: 'not_found' };
+                return { ok: false, reason: 'already_processed', status: existing.status };
             }
-        }
 
-        const validation = validateProposedActions(draft.proposedActions, originalTx, parseAmount);
-        if (!validation.valid) {
-            await tx.pendingDraft.update({ where: { id: draft.id }, data: { status: 'CANCELLED' } });
-            return { ok: false, reason: 'invalid_actions', error: validation.error };
-        }
+            const draft = await tx.pendingDraft.findUnique({ where: { id: draftId } });
 
-        const actions = validation.actions;
-        const needsBatch = actions.length > 1 || Boolean(originalTx);
-        const batchId = needsBatch ? crypto.randomUUID() : null;
-
-        const previousState = originalTx
-            ? {
-                appliedBatchId: batchId,
-                confirmedAt: Date.now(),
-                wasDeleteOnly: actions.length === 1 && actions[0].op === 'delete',
-                original: {
-                    id: originalTx.id,
-                    type: originalTx.type,
-                    amount: Number(originalTx.amount),
-                    source: originalTx.source || 'card',
-                    toSource: originalTx.toSource || null,
-                    category: originalTx.category,
-                    description: originalTx.description,
-                    workspace: originalTx.workspace || 'Особисте',
-                    batchId: originalTx.batchId || null
+            let originalTx = null;
+            if (draft.originalTxId) {
+                originalTx = await tx.transaction.findUnique({ where: { id: draft.originalTxId } });
+                if (!originalTx || originalTx.is_deleted) {
+                    await tx.pendingDraft.update({ where: { id: draft.id }, data: { status: 'CANCELLED' } });
+                    return { ok: false, reason: 'original_missing' };
                 }
             }
-            : null;
 
-        const appliedTxs = [];
-        let deletedOriginal = false;
-
-        for (const act of actions) {
-            if (act.op === 'delete') {
-                await tx.transaction.update({
-                    where: { id: originalTx.id },
-                    data: { is_deleted: true, batchId }
-                });
-                deletedOriginal = true;
-            } else if (act.op === 'update') {
-                const updated = await tx.transaction.update({
-                    where: { id: originalTx.id },
-                    data: {
-                        type: act.type,
-                        amount: act.amount,
-                        source: act.source,
-                        toSource: act.toSource,
-                        category: act.category,
-                        workspace: act.workspace,
-                        description: act.description,
-                        batchId
-                    }
-                });
-                appliedTxs.push({ op: 'update', tx: updated });
-            } else if (act.op === 'create') {
-                const created = await tx.transaction.create({
-                    data: {
-                        type: act.type,
-                        amount: act.amount,
-                        source: act.source,
-                        toSource: act.toSource,
-                        category: act.category,
-                        workspace: act.workspace,
-                        description: act.description,
-                        batchId,
-                        is_test: Boolean(draft.is_test),
-                        ...(confirmMessageId && !originalTx && actions.length === 1
-                            ? { telegramMessageId: confirmMessageId }
-                            : {})
-                    }
-                });
-                appliedTxs.push({ op: 'create', tx: created });
+            const validation = validateProposedActions(draft.proposedActions, originalTx, parseAmount);
+            if (!validation.valid) {
+                await tx.pendingDraft.update({ where: { id: draft.id }, data: { status: 'CANCELLED' } });
+                return { ok: false, reason: 'invalid_actions', error: validation.error };
             }
-        }
 
-        await tx.pendingDraft.update({
-            where: { id: draft.id },
-            data: { status: 'CONFIRMED', previousState }
+            const actions = validation.actions;
+            const needsBatch = actions.length > 1 || Boolean(originalTx);
+            const batchId = needsBatch ? crypto.randomUUID() : null;
+
+            const previousState = originalTx
+                ? {
+                    appliedBatchId: batchId,
+                    confirmedAt: Date.now(),
+                    wasDeleteOnly: actions.length === 1 && actions[0].op === 'delete',
+                    original: {
+                        id: originalTx.id,
+                        type: originalTx.type,
+                        amount: Number(originalTx.amount),
+                        source: originalTx.source || 'card',
+                        toSource: originalTx.toSource || null,
+                        category: originalTx.category,
+                        description: originalTx.description,
+                        workspace: originalTx.workspace || 'Особисте',
+                        batchId: originalTx.batchId || null
+                    }
+                }
+                : null;
+
+            const appliedTxs = [];
+            let deletedOriginal = false;
+
+            for (const act of actions) {
+                if (act.op === 'delete') {
+                    await tx.transaction.update({
+                        where: { id: originalTx.id },
+                        data: { is_deleted: true, batchId }
+                    });
+                    deletedOriginal = true;
+                } else if (act.op === 'update') {
+                    const updated = await tx.transaction.update({
+                        where: { id: originalTx.id },
+                        data: {
+                            type: act.type,
+                            amount: act.amount,
+                            source: act.source,
+                            toSource: act.toSource,
+                            category: act.category,
+                            workspace: act.workspace,
+                            description: act.description,
+                            batchId
+                        }
+                    });
+                    appliedTxs.push({ op: 'update', tx: updated });
+                } else if (act.op === 'create') {
+                    const created = await tx.transaction.create({
+                        data: {
+                            type: act.type,
+                            amount: act.amount,
+                            source: act.source,
+                            toSource: act.toSource,
+                            category: act.category,
+                            workspace: act.workspace,
+                            description: act.description,
+                            batchId,
+                            is_test: Boolean(draft.is_test),
+                            ...(confirmMessageId && !originalTx && actions.length === 1
+                                ? { telegramMessageId: confirmMessageId }
+                                : {})
+                        }
+                    });
+                    appliedTxs.push({ op: 'create', tx: created });
+                }
+            }
+
+            await tx.pendingDraft.update({
+                where: { id: draft.id },
+                data: { status: 'CONFIRMED', previousState }
+            });
+
+            return { ok: true, draft, appliedTxs, deletedOriginal, originalTx, batchId };
         });
-
-        return { ok: true, draft, appliedTxs, deletedOriginal, originalTx, batchId };
-    });
+    } finally {
+        inFlightDrafts.delete(draftId);
+    }
 }
 
 /**
  * ❌ Скасовує чернетку (таблиця Transaction залишається недоторканою).
  */
 async function cancelPendingDraft(draftId) {
-    const draft = await prisma.pendingDraft.findUnique({ where: { id: draftId } });
-    if (!draft) return { ok: false, reason: 'not_found' };
-    if (draft.status !== 'PENDING') return { ok: false, reason: 'already_processed', status: draft.status };
+    if (inFlightDrafts.has(draftId)) {
+        return { ok: false, reason: 'already_processed', status: 'PROCESSING' };
+    }
+    inFlightDrafts.add(draftId);
 
-    await prisma.pendingDraft.update({
-        where: { id: draft.id },
-        data: { status: 'CANCELLED' }
-    });
-    return { ok: true };
+    try {
+        const updated = await prisma.pendingDraft.updateMany({
+            where: { id: draftId, status: 'PENDING' },
+            data: { status: 'CANCELLED' }
+        });
+        if (updated.count === 0) {
+            const existing = await prisma.pendingDraft.findUnique({ where: { id: draftId } });
+            if (!existing) return { ok: false, reason: 'not_found' };
+            return { ok: false, reason: 'already_processed', status: existing.status };
+        }
+        return { ok: true };
+    } finally {
+        inFlightDrafts.delete(draftId);
+    }
 }
 
 module.exports = {

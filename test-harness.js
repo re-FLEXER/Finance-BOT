@@ -173,7 +173,7 @@ module.exports = function load({ ai, env = {} }) {
 
     const mocks = {
         dotenv: { config() {} },
-        express: Object.assign(() => ({ use() {}, post: (p, fn) => { handlers.post[p] = fn; }, get: (p, fn) => { handlers.get[p] = fn; }, listen() {} }), { json: () => {} }),
+        express: Object.assign(() => ({ disable() {}, use() {}, post: (p, fn) => { handlers.post[p] = fn; }, get: (p, fn) => { handlers.get[p] = fn; }, listen() {} }), { json: () => {} }),
         'node-cron': { schedule() {} },
         telegraf: {
             Telegraf: class {

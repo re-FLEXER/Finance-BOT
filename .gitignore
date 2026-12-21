@@ -16,3 +16,6 @@ npm-debug.log*
 # База даних (SQLite залишки)
 prisma/*.db
 prisma/*.db-journal
+
+# Локальні Red Team / dev-скрипти (ніколи не комітити)
+*.local.js

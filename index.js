@@ -33,15 +33,26 @@ const {
     cancelPendingDraft
 } = require('./reply-fix');
 
+const inFlightSelfTx = new Set();
+
 // ==========================================
 // ⚙️ ІНІЦІАЛІЗАЦІЯ ВЕБСЕРВЕРА, БОТА ТА ГЛОБАЛЬНИХ ОБРОБНИКІВ
 // ==========================================
 const app = express();
-app.use(express.json());
+app.disable('x-powered-by');
+app.use(express.json({ limit: '64kb' }));
+
+// Чистий обробник битого JSON / Payload Too Large без витоку стек-трейсу
+app.use((err, req, res, next) => {
+    if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Payload Too Large' });
+    if (err?.status === 400 && 'body' in err) return res.status(400).json({ error: 'Invalid JSON' });
+    return next(err);
+});
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
-bot.catch(err => console.error('Telegraf Error:', err));
-process.on('unhandledRejection', reason => console.error('Unhandled Rejection:', reason));
+bot.catch((err, ctx) => {
+    console.error(`💥 Помилка Telegraf (${ctx?.updateType || 'unknown'}):`, err);
+});
 
 // 🧭 Час останнього сповіщення для кожного стороннього користувача.
 const alertCooldowns = new Map();
@@ -1339,6 +1350,9 @@ bot.action(/^self_tx_(income|cash|refund)_(\d+)$/, async (ctx) => {
     const mode = ctx.match[1];
     const txId = parseInt(ctx.match[2], 10);
 
+    if (inFlightSelfTx.has(txId)) return;
+    inFlightSelfTx.add(txId);
+
     try {
         const original = await prisma.transaction.findUnique({ where: { id: txId } });
         if (!original || original.is_deleted) {
@@ -1358,7 +1372,14 @@ bot.action(/^self_tx_(income|cash|refund)_(\d+)$/, async (ctx) => {
             resultLabel = '↩️ Зафіксовано як <b>Повернення переказу</b> (дохід = 0, витрата = 0)';
         }
 
-        await prisma.transaction.update({ where: { id: txId }, data: updateData });
+        // 🛡️ Атомарний захист від Replay: оновлюємо лише ще не підтверджений самопереказ.
+        const claimed = await prisma.transaction.updateMany({
+            where: { id: txId, is_deleted: false, type: 'income', category: 'Переказ' },
+            data: updateData
+        });
+        if (claimed.count === 0) {
+            return await ctx.editMessageText('ℹ️ Цей переказ уже підтверджено або видалено.');
+        }
 
         const amountText = Number(original.amount).toFixed(2);
         await ctx.editMessageText(
@@ -1371,6 +1392,8 @@ bot.action(/^self_tx_(income|cash|refund)_(\d+)$/, async (ctx) => {
     } catch (e) {
         console.error('💥 Помилка обробки self_tx кнопки:', e);
         await ctx.reply('❌ Не вдалося оновити операцію.');
+    } finally {
+        inFlightSelfTx.delete(txId);
     }
 });
 
