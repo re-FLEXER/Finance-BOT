@@ -5,7 +5,12 @@ const cron = require('node-cron');
 const crypto = require('crypto');
 const { Telegraf, Markup } = require('telegraf');
 const { prisma, getStatsData } = require('./stats-engine');
-const { generateTextWithFallback, generateTextWithRetry, generateChatTextWithFallback } = require('./fallback-ai');
+const {
+    generateTextWithFallback,
+    // [NOT AVAILABLE] Тимчасово вимкнено разом з AI-аналізом у щоденному звіті:
+    // generateTextWithRetry,
+    generateChatTextWithFallback
+} = require('./fallback-ai');
 const { getMonthlyAnalyticsData } = require('./monthly-analytics');
 const { generateMonthlyAudit } = require('./monthly-ai');
 const { generateCsvReport, generateDatabaseJsonBackup } = require('./export-helpers');
@@ -453,6 +458,15 @@ const showStats = async (ctx) => {
         const debtProgressBar = generateProgressBar(stats.payDebtTotal, totalDebt);
         const hasDebt = stats.currentIOwe > 0 || stats.payDebtTotal > 0;
 
+        /* [NOT AVAILABLE] Тимчасово приховано блок «Проєкти та фриланс», щоб не перевантажувати /stats:
+        const projectsBlock =
+`\n━━━━━━━━━━━━━━━━━━━━━
+💼 <b>ПРОЄКТИ ТА ФРИЛАНС</b>
+🟢 <b>Доходи:</b> <code>${stats.wIncome.toFixed(2)}</code> грн
+🔴 <b>Витрати:</b> <code>${stats.wExpense.toFixed(2)}</code> грн
+📈 <b>Чиста рентабельність:</b> <code>${stats.workProfit.toFixed(2)}</code> грн`;
+        */
+
         const message = 
 `📊 <b>ФІНАНСОВА СТАТИСТИКА</b>
 ━━━━━━━━━━━━━━━━━━━━━
@@ -468,12 +482,7 @@ const showStats = async (ctx) => {
 ⚠️ <b>Я винен (Пасив):</b> <code>${stats.currentIOwe.toFixed(2)}</code> грн
 ${hasDebt ? `📉 <b>Виплата боргу:</b> ${debtProgressBar}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━
-💰 <b>ЧИСТИЙ КАПІТАЛ:</b> <code>${stats.totalCapital.toFixed(2)}</code> грн
-━━━━━━━━━━━━━━━━━━━━━
-💼 <b>ПРОЄКТИ ТА ФРИЛАНС</b>
-🟢 <b>Доходи:</b> <code>${stats.wIncome.toFixed(2)}</code> грн
-🔴 <b>Витрати:</b> <code>${stats.wExpense.toFixed(2)}</code> грн
-📈 <b>Чиста рентабельність:</b> <code>${stats.workProfit.toFixed(2)}</code> грн`;
+💰 <b>ЧИСТИЙ КАПІТАЛ:</b> <code>${stats.totalCapital.toFixed(2)}</code> грн`;
         
         await ctx.replyWithHTML(message);
     } catch (error) {
@@ -881,32 +890,12 @@ bot.command('test_stats', async (ctx) => {
 });
 
 bot.command('test_report', async (ctx) => {
-    const statusMsg = await ctx.reply('🧪 Генерую пробний вечірній AI-звіт по пісочниці...');
     try {
         const data = await getDailyReportData({ testOnly: true });
-        let categoriesText = '';
-        for (const [cat, sum] of Object.entries(data.categoryExpenses || {})) {
-            categoriesText += `  • ${escapeHtml(cat)}: <code>${sum.toFixed(2)}</code> грн\n`;
-        }
-
-        const aiRes = await generateDailyAiAnalysis(data, { testOnly: true });
-        const reportMessage =
-            `🧪 <b>ПРОБНИЙ ЗВІТ ПІСОЧНИЦІ</b>\n` +
-            `━━━━━━━━━━━━━━━━━━\n` +
-            `🟢 <b>Доходи:</b> +<code>${data.dayIncome.toFixed(2)}</code> грн\n` +
-            `🔴 <b>Чисті витрати:</b> -<code>${data.dayExpense.toFixed(2)}</code> грн\n\n` +
-            `${categoriesText ? `📂 <b>Категорії:</b>\n${categoriesText}\n` : '👌 Тестових витрат немає!\n\n'}` +
-            `💳 <b>Картка (тест):</b> <code>${data.realBalance.toFixed(2)}</code> грн | 💵 <b>Готівка:</b> <code>${data.cashBalance.toFixed(2)}</code> грн\n` +
-            `💰 <b>Капітал (тест):</b> <code>${data.totalCapital.toFixed(2)}</code> грн\n` +
-            `━━━━━━━━━━━━━━━━━━\n` +
-            `🤖 <b>AI-Аналітик:</b>\n${cleanAiResponse(aiRes.text)}\n\n` +
-            `🤖 <i>${aiRes.provider}</i>`;
-
-        await ctx.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+        const reportMessage = formatDailyReportMessage(data, { isTest: true });
         await ctx.replyWithHTML(reportMessage);
     } catch (e) {
         console.error('💥 Помилка /test_report:', e);
-        await ctx.telegram.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
         await ctx.reply('❌ Не вдалося згенерувати пробний звіт пісочниці.');
     }
 });
@@ -2368,69 +2357,201 @@ app.get('/ping', async (req, res) => {
  * 📊 Підсумовує чисті доходи й витрати (expense − refund) за сьогодні та додає залишки.
  * @param {{testOnly?: boolean}} [options] — режим ізольованої тестової пісочниці.
  */
+const MONTHS_GENITIVE = [
+    'січня', 'лютого', 'березня', 'квітня', 'травня', 'червня',
+    'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'
+];
+
+/**
+ * 💵 Форматує суму з пробілами для тисяч і двома знаками після крапки (напр. 8 072.21).
+ * @param {number} value — сума у гривнях.
+ * @returns {string} Відформатована сума.
+ */
+function formatMoney(value) {
+    const num = Number(value || 0);
+    const [intPart, decPart] = num.toFixed(2).split('.');
+    return `${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ')}.${decPart}`;
+}
+
+/**
+ * 📊 Підсумовує чисті доходи й витрати дня, частку великих витрат від залишку картки та пульс місяця.
+ * @param {{testOnly?: boolean}} [options] — режим ізольованої тестової пісочниці.
+ */
 async function getDailyReportData({ testOnly = false } = {}) {
-    const startOfDay = new Date();
+    const now = new Date();
+    const startOfDay = new Date(now);
     startOfDay.setHours(0, 0, 0, 0);
 
-    const endOfDay = new Date();
+    const endOfDay = new Date(now);
     endOfDay.setHours(23, 59, 59, 999);
 
-    const dailyTx = await prisma.transaction.findMany({
-        where: {
-            createdAt: { gte: startOfDay, lte: endOfDay },
-            is_deleted: false,
-            is_test: testOnly
-        }
-    });
+    const [dailyTx, monthly] = await Promise.all([
+        prisma.transaction.findMany({
+            where: {
+                createdAt: { gte: startOfDay, lte: endOfDay },
+                is_deleted: false,
+                is_test: testOnly
+            }
+        }),
+        getMonthlyAnalyticsData({ testOnly })
+    ]);
 
     let dayIncomeCents = 0;
     const categoryExpenseCents = {};
     const categoryRefundCents = {};
+    const cardCategoryExpenseCents = {};
+    const cardCategoryRefundCents = {};
 
     dailyTx.forEach(t => {
         const amountCents = Math.round(Number(t.amount) * 100);
+        const isCard = (t.source || 'card') === 'card';
+
         if (t.type === 'income') {
             dayIncomeCents += amountCents;
         } else if (t.type === 'expense') {
             categoryExpenseCents[t.category] = (categoryExpenseCents[t.category] || 0) + amountCents;
+            if (isCard) {
+                cardCategoryExpenseCents[t.category] = (cardCategoryExpenseCents[t.category] || 0) + amountCents;
+            }
         } else if (t.type === 'refund') {
             categoryRefundCents[t.category] = (categoryRefundCents[t.category] || 0) + amountCents;
+            if (isCard) {
+                cardCategoryRefundCents[t.category] = (cardCategoryRefundCents[t.category] || 0) + amountCents;
+            }
         }
     });
 
     let dayExpenseCents = 0;
     let netRefundExcessCents = 0;
-    const categoryExpenses = {};
+    let todayCardNetExpenseCents = 0;
+    const rawCategories = [];
     const allCats = new Set([...Object.keys(categoryExpenseCents), ...Object.keys(categoryRefundCents)]);
 
     allCats.forEach(cat => {
         const net = (categoryExpenseCents[cat] || 0) - (categoryRefundCents[cat] || 0);
+        const cardNet = Math.max(0, (cardCategoryExpenseCents[cat] || 0) - (cardCategoryRefundCents[cat] || 0));
+
         if (net > 0) {
-            categoryExpenses[cat] = net / 100;
             dayExpenseCents += net;
+            todayCardNetExpenseCents += cardNet;
+            rawCategories.push({ category: cat, amount: net / 100, cardNetCents: cardNet });
         } else if (net < 0) {
             netRefundExcessCents += Math.abs(net);
         }
     });
 
-    const globalStats = await getStatsData(prisma, { testOnly });
+    // 💳 Рахуємо відсоток, який кожна велика витрата з'їла від вільного залишку картки до сьогоднішніх списань.
+    const cardBalanceCents = Math.round(monthly.metrics.cardBalance * 100);
+    const cardPoolCents = Math.max(0, cardBalanceCents) + todayCardNetExpenseCents;
+
+    const categoryBreakdown = rawCategories
+        .sort((a, b) => b.amount - a.amount)
+        .map(item => {
+            const cardSharePct = (cardPoolCents > 0 && item.cardNetCents > 0)
+                ? Math.round((item.cardNetCents / cardPoolCents) * 100)
+                : 0;
+            return {
+                category: item.category,
+                amount: item.amount,
+                cardSharePct: cardSharePct >= 10 ? cardSharePct : null
+            };
+        });
+
+    const categoryExpenses = {};
+    categoryBreakdown.forEach(item => {
+        categoryExpenses[item.category] = item.amount;
+    });
+
+    const monthExpense = monthly.metrics.expense;
+    const topMonthEntry = monthly.topCategories[0] || null;
+    const topCategory = topMonthEntry && monthExpense > 0
+        ? {
+            name: topMonthEntry.category,
+            amount: topMonthEntry.amount,
+            pct: Math.round((topMonthEntry.amount / monthExpense) * 100)
+        }
+        : null;
+
+    const dayOfMonth = now.getDate();
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const monthNameGenitive = MONTHS_GENITIVE[now.getMonth()];
 
     return {
+        dayOfMonth,
+        daysInMonth,
+        monthNameGenitive,
         dayIncome: dayIncomeCents / 100,
         dayExpense: dayExpenseCents / 100,
         netRefundExcess: netRefundExcessCents / 100,
         categoryExpenses,
-        realBalance: globalStats.cardBalance,
-        cashBalance: globalStats.cashBalance,
-        totalCapital: globalStats.totalCapital
+        categoryBreakdown,
+        realBalance: monthly.metrics.cardBalance,
+        cashBalance: monthly.metrics.cashBalance,
+        totalCapital: monthly.metrics.totalCapital,
+        monthExpense,
+        monthDelta: monthly.metrics.delta,
+        topCategory
     };
 }
-    
+
 /**
- * 🤖 Формує короткий аналіз дня, зіставляючи чисті витрати із середнім за 7 днів.
- * @param {object} dailyData — доходи, витрати, категорії та залишки за день.
- * @param {{testOnly?: boolean}} [options] — режим ізольованої тестової пісочниці.
+ * 🌙 Формує чистий компактний дашборд дня без AI-води та прогнозів.
+ * @param {object} data — результат getDailyReportData.
+ * @param {{isTest?: boolean}} [options] — чи додавати мітку тестової пісочниці.
+ * @returns {string} Готове HTML-повідомлення для Telegram.
  */
+function formatDailyReportMessage(data, { isTest = false } = {}) {
+    const header = isTest
+        ? `🧪 <b>Пробний підсумок дня — ${data.dayOfMonth} ${data.monthNameGenitive}</b>`
+        : `🌙 <b>Підсумок дня — ${data.dayOfMonth} ${data.monthNameGenitive}</b>`;
+
+    const dayLines = [];
+    const hasActivity = data.dayIncome > 0 || data.dayExpense > 0 || data.netRefundExcess > 0;
+
+    if (!hasActivity) {
+        dayLines.push('Операцій не було (<code>0.00</code> грн)');
+    } else {
+        if (data.dayIncome > 0) {
+            dayLines.push(`🟢 <b>Доходи:</b> +<code>${formatMoney(data.dayIncome)}</code> грн`);
+        }
+        if (data.dayExpense > 0) {
+            dayLines.push(`🔴 <b>Витрати:</b> -<code>${formatMoney(data.dayExpense)}</code> грн`);
+            data.categoryBreakdown.forEach(item => {
+                const shareBadge = item.cardSharePct !== null
+                    ? ` <i>(−${item.cardSharePct}% залишку картки)</i>`
+                    : '';
+                dayLines.push(`  • ${escapeHtml(item.category)}: <code>${formatMoney(item.amount)}</code> грн${shareBadge}`);
+            });
+        }
+        if (data.netRefundExcess > 0) {
+            dayLines.push(`↩️ <b>Повернення:</b> +<code>${formatMoney(data.netRefundExcess)}</code> грн`);
+        }
+    }
+
+    const deltaSign = data.monthDelta > 0 ? '+' : '';
+    const topCategoryLine = data.topCategory
+        ? `• Топ-категорія: <b>${escapeHtml(data.topCategory.name)}</b> — <code>${formatMoney(data.topCategory.amount)}</code> грн <i>(${data.topCategory.pct}%)</i>`
+        : `• Топ-категорія: <i>ще немає витрат</i>`;
+
+    return [
+        header,
+        ...dayLines,
+        '',
+        `💳 <b>Картка:</b> <code>${formatMoney(data.realBalance)}</code> грн | 💵 <b>Готівка:</b> <code>${formatMoney(data.cashBalance)}</code> грн`,
+        `💰 <b>Капітал:</b> <code>${formatMoney(data.totalCapital)}</code> грн`,
+        '',
+        `📊 <b>Пульс ${data.monthNameGenitive} (${data.dayOfMonth}/${data.daysInMonth} дн.):</b>`,
+        `• Витрачено: <code>${formatMoney(data.monthExpense)}</code> грн`,
+        `• Баланс місяця: <code>${deltaSign}${formatMoney(data.monthDelta)}</code> грн`,
+        topCategoryLine
+    ].join('\n');
+}
+
+/* ==========================================
+ * [NOT AVAILABLE] AI-аналітик для щоденного звіту — тимчасово вимкнено.
+ * Щоденний звіт переведено на чистий дашборд-телеметрію без AI-води;
+ * глибокий AI-розбір польотів зосереджено у /monthly та /advice.
+ * ==========================================
 async function generateDailyAiAnalysis(dailyData, { testOnly = false } = {}) {
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
@@ -2454,34 +2575,12 @@ async function generateDailyAiAnalysis(dailyData, { testOnly = false } = {}) {
         ? `- Чисті повернення понад сьогоднішні витрати (за попередні дні): ${dailyData.netRefundExcess.toFixed(2)} грн\n`
         : '';
 
-    const prompt = `
-Ти — особистий фінансовий аналітик та тренер.
-Проаналізуй фінансовий день користувача та надай коротку, влучну, структуровану аналітику.
-ВАЖЛИВО: усі суми нижче вже очищені від переказів (transfer) та компенсацій/сплітів (refund) — це реальні чисті витрати користувача.
-
-ДАНІ ЗА СЬОГОДНІ:
-- Доходи за день: ${dailyData.dayIncome} грн
-- Чисті витрати за день: ${dailyData.dayExpense} грн
-${refundNote}- Категорії витрат за сьогодні: ${JSON.stringify(dailyData.categoryExpenses)}
-- Реальний залишок на картці: ${dailyData.realBalance} грн
-- Готівка: ${dailyData.cashBalance ?? 0} грн
-- Загальний капітал: ${dailyData.totalCapital} грн
-
-КОНТЕКСТ ДЛЯ ПОРІВНЯННЯ:
-- Середні чисті денні витрати за останні 7 днів: ${avgDailyExpense.toFixed(2)} грн
-
-СФОРМУЙ ВІДПОВІДЬ СУВОРО ЗА ТАКИМИ 4 ПУНКТАМИ (використовуй емодзі, звертайся на "ти" в дружньому тоні):
-1. 📉 **Порівняння:** Порівняй сьогоднішні витрати із середніми за тиждень (${avgDailyExpense.toFixed(2)} грн).
-2. 🍿 **Структура:** Оціни, на що пішли гроші (чи були це імпульсивні витрати, чи необхідні). Якщо витрат 0 — похвали за "сухий день".
-3. 💰 **Капітал:** Коротка порада щодо збережень або балансу на основі поточного капіталу (${dailyData.totalCapital} грн).
-4. 🧐 **Питання на вечір:** Постав ОДНЕ влучне запитання про сьогоднішні рішення/покупки, яке змусить замислитися.
-
-Пиши українською мовою, без складних термінів, стисло та по суті.
-`;
+    const prompt = `...`;
 
     const result = await generateTextWithRetry(prompt, 5, 12000, { json: false });
     return result;
 }
+*/
 
 // ==========================================
 // ⏰ ЗАВДАННЯ ЗА РОЗКЛАДОМ ТА ЩОДЕННІ ЗВІТИ
@@ -2504,65 +2603,16 @@ cron.schedule('55 23 28-31 * *', async () => {
 });
 
 /**
- * 🌙 Формує та надсилає щоденний звіт; за недоступності ШІ ставить аналіз у чергу.
- * @returns {Promise<void>} Завершується після надсилання звіту або запису завдання в чергу.
+ * 🌙 Формує та надсилає чистий щоденний дашборд о 23:54 (без AI-води).
+ * @returns {Promise<void>} Завершується після надсилання звіту.
  */
 cron.schedule('54 23 * * *', async () => {
     try {
         const data = await getDailyReportData();
-
-        const todayFormatted = new Date().toLocaleDateString('uk-UA', {
-            day: 'numeric',
-            month: 'long',
-            year: 'numeric'
-        });
-
-        let categoriesText = '';
-        if (data.categoryExpenses && Object.keys(data.categoryExpenses).length > 0) {
-            for (const [cat, sum] of Object.entries(data.categoryExpenses)) {
-                categoriesText += `  • ${escapeHtml(cat)}: <code>${sum.toFixed(2)}</code> грн\n`;
-            }
-        }
-
-        let aiText = '';
-        let aiProvider = '';
-
-        try {
-            // 🤖 Спершу пробуємо створити аналіз із повторними спробами.
-            const aiRes = await generateDailyAiAnalysis(data);
-            aiText = aiRes.text;
-            aiProvider = aiRes.provider;
-        } catch (aiError) {
-            console.error('🚨 Обидва AI-сервіси (Gemini та Groq) недоступні після всіх спроб! Запис у PENDING...', aiError.message);
-            
-            // 📥 Якщо обидва провайдери недоступні, відкладаємо аналіз у черзі.
-            await prisma.reportQueue.create({
-                data: {
-                    prompt: JSON.stringify(data),
-                    status: 'PENDING'
-                }
-            });
-
-            aiText = '⚠️ AI-аналітик тимчасово недоступний через високе навантаження мережі. Завдання збережено в чергу БД і буде додано автоматично пізніше.';
-        }
-
-        const reportMessage = 
-`🌙 <b>ФІНАНСОВИЙ ПІДСУМОК ДНЯ — ${todayFormatted}</b>
-━━━━━━━━━━━━━━━━━━
-🟢 <b>Доходи за день:</b> +<code>${data.dayIncome.toFixed(2)}</code> грн
-🔴 <b>Витрати за день:</b> -<code>${data.dayExpense.toFixed(2)}</code> грн
-
-${categoriesText ? `📂 <b>Категорії витрат:</b>\n${categoriesText}` : '👌 Сьогодні витрат не було!\n'}
-💳 <b>Реальний залишок (Картка):</b> <code>${data.realBalance.toFixed(2)}</code> грн
-💰 <b>Загальний капітал:</b> <code>${data.totalCapital.toFixed(2)}</code> грн
-━━━━━━━━━━━━━━━━━━
-🤖 <b>AI-Аналітик:</b>
-${cleanAiResponse(aiText)}
-${aiProvider ? `\n🤖 <i>Згенеровано за допомогою: ${aiProvider}</i>` : ''}`;
+        const reportMessage = formatDailyReportMessage(data);
 
         await bot.telegram.sendMessage(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
         await saveChatMessage(process.env.MY_CHAT_ID, 'model', reportMessage);
-
     } catch (error) {
         console.error('💥 Помилка відправки авто-звіту:', error);
     }
@@ -2570,11 +2620,11 @@ ${aiProvider ? `\n🤖 <i>Згенеровано за допомогою: ${aiPr
     timezone: "Europe/Kyiv"
 });
 
-/**
- * 🔄 Раз на пів години повторно обробляє відкладені денні звіти.
- * @returns {Promise<void>} Завершується після перевірки всіх очікуваних завдань.
- */
-cron.schedule('*/30 * * * *', async () => {
+/* ==========================================
+ * [NOT AVAILABLE] Polling-крон черги ReportQueue ("Нічний санітар") — тимчасово вимкнено.
+ * Щоденний звіт більше не залежить від AI і не ставить завдання в ReportQueue.
+ * ==========================================
+cron.schedule('*\/30 * * * *', async () => {
     try {
         const pendingReports = await prisma.reportQueue.findMany({
             where: { status: 'PENDING' }
@@ -2585,8 +2635,6 @@ cron.schedule('*/30 * * * *', async () => {
         for (const report of pendingReports) {
             try {
                 const dailyData = JSON.parse(report.prompt);
-                
-                // 🤖 Повторно формуємо аналіз для збереженого звіту.
                 const aiRes = await generateDailyAiAnalysis(dailyData);
 
                 const reportMessage = 
@@ -2600,12 +2648,10 @@ ${cleanAiResponse(aiRes.text)}
                 await bot.telegram.sendMessage(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
                 await saveChatMessage(process.env.MY_CHAT_ID, 'model', reportMessage);
 
-                // ✅ Позначаємо завдання виконаним лише після надсилання звіту.
                 await prisma.reportQueue.update({
                     where: { id: report.id },
                     data: { status: 'DONE' }
                 });
-
             } catch (itemError) {
                 console.warn(`⏳ Завдання #${report.id} не вдалося обробити цього разу: ${itemError.message}`);
             }
@@ -2616,6 +2662,7 @@ ${cleanAiResponse(aiRes.text)}
 }, {
     timezone: "Europe/Kyiv"
 });
+*/
 
 // ==========================================
 // 🚀 МЕНЮ КОМАНД І РЕЄСТРАЦІЯ TELEGRAM WEBHOOK
