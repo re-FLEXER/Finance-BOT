@@ -8,17 +8,77 @@ const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 const GEMINI_INTERACTIVE_TIMEOUT_MS = 12000;
 const GEMINI_REPORT_TIMEOUT_MS = 30000;
 
+const GROQ_MAIN_MODEL = 'openai/gpt-oss-120b';
+const GROQ_BACKUP_MODEL = 'qwen/qwen3.8-27b';
+const GEMINI_EMERGENCY_MODEL = 'gemini-3.5-flash-lite';
+
 // ==========================================
 // ⏳ СПІЛЬНІ ДОПОМІЖНІ ФУНКЦІЇ ДЛЯ AI-ЗАПИТІВ
 // ==========================================
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function stripThinkingTags(text) {
+    return String(text || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+}
+
+function normalizeProviderResponse(rawText, json) {
+    let cleanedText = stripThinkingTags(rawText);
+
+    if (json) {
+        cleanedText = cleanedText
+            .replace(/```json/gi, '')
+            .replace(/```/g, '')
+            .trim();
+
+        const firstBrace = cleanedText.indexOf('{');
+        const lastBrace = cleanedText.lastIndexOf('}');
+
+        if (firstBrace === -1 || lastBrace === -1 || lastBrace < firstBrace) {
+            throw new Error('Очікувався JSON-об’єкт, але відповідь не містить валідних дужок {}');
+        }
+
+        cleanedText = cleanedText.substring(firstBrace, lastBrace + 1);
+    }
+
+    if (!cleanedText) {
+        throw new Error('Порожня відповідь від AI-провайдера');
+    }
+
+    return cleanedText;
+}
+
+async function callGroqCompletion(model, messages, timeoutMs) {
+    const chatCompletion = await groq.chat.completions.create(
+        { model, messages },
+        { timeout: timeoutMs, maxRetries: 0 }
+    );
+    return chatCompletion.choices[0]?.message?.content || '';
+}
+
+async function runProviderCascade(steps) {
+    let lastError = null;
+
+    for (const step of steps) {
+        try {
+            return await step.run();
+        } catch (err) {
+            lastError = err;
+            const status = err?.status || err?.statusCode || 'N/A';
+            console.warn(`⚠️ [AI FALLBACK] ${step.label} недоступний (status=${status}): ${err?.message || err}`);
+        }
+    }
+
+    throw new Error('ALL_AI_PROVIDERS_DOWN', { cause: lastError });
+}
+
 // ==========================================
-// 🤖 ГЕНЕРАЦІЯ ТЕКСТУ З РЕЗЕРВНИМ ПРОВАЙДЕРОМ
+// 🤖 ГЕНЕРАЦІЯ ТЕКСТУ З КАСКАДОМ ПРОВАЙДЕРІВ
 // ==========================================
 /**
- * 🤖 Запитує структуровану відповідь у Gemini та за помилки перемикається на Groq.
- * @param {string} prompt — текст запиту для обох ШІ-провайдерів.
+ * 🤖 Каскад: Groq (GPT-OSS-120B) → Groq (Qwen 3.8 27B) → Gemini (3.5 Flash-Lite).
+ * @param {string} prompt — текст запиту для ШІ-провайдерів.
  * @param {{json?: boolean, timeoutMs?: number, responseSchema?: object}} [options] — параметри формату та таймауту.
  * @returns {Promise<{text: string, provider: string}>} Очищена відповідь і назва провайдера.
  */
@@ -27,119 +87,111 @@ async function generateTextWithFallback(prompt, {
     timeoutMs = GEMINI_INTERACTIVE_TIMEOUT_MS,
     responseSchema
 } = {}) {
-    let rawText;
-    let providerName;
+    const allowedList = ALL_ALLOWED_CATEGORIES.join(', ');
+    const groqMessages = [
+        ...(json ? [{
+            role: 'system',
+            content: `You are a strict JSON extractor for a Ukrainian financial bot. ALL category names MUST be in Ukrainian and chosen STRICTLY from this list: [${allowedList}]. NEVER use Alcohol/Tobacco/Vaping or English words. Output ONLY valid JSON.`
+        }] : []),
+        { role: 'user', content: prompt }
+    ];
 
-    try {
-        const generationConfig = json
-            ? {
-                responseMimeType: 'application/json',
-                ...(responseSchema ? { responseSchema } : {})
+    return runProviderCascade([
+        {
+            label: `Groq (${GROQ_MAIN_MODEL})`,
+            run: async () => {
+                const raw = await callGroqCompletion(GROQ_MAIN_MODEL, groqMessages, timeoutMs);
+                return {
+                    text: normalizeProviderResponse(raw, json),
+                    provider: 'Groq (GPT-OSS-120B)'
+                };
             }
-            : undefined;
+        },
+        {
+            label: `Groq (${GROQ_BACKUP_MODEL})`,
+            run: async () => {
+                const raw = await callGroqCompletion(GROQ_BACKUP_MODEL, groqMessages, timeoutMs);
+                return {
+                    text: normalizeProviderResponse(raw, json),
+                    provider: 'Groq (Qwen 3.8 27B)'
+                };
+            }
+        },
+        {
+            label: `Gemini (${GEMINI_EMERGENCY_MODEL})`,
+            run: async () => {
+                const generationConfig = json
+                    ? {
+                        responseMimeType: 'application/json',
+                        ...(responseSchema ? { responseSchema } : {})
+                    }
+                    : undefined;
 
-        const modelConfig = {
-            model: 'gemini-3.6-flash',
-            ...(generationConfig ? { generationConfig } : {})
-        };
-        const model = genAI.getGenerativeModel(modelConfig, { timeout: timeoutMs });
-        const result = await model.generateContent(prompt);
-        rawText = result.response.text();
-        providerName = 'Gemini (3.6 Flash)';
-    } catch (geminiErr) {
-        console.error('🚨 [AI FALLBACK] Помилка виклику Gemini (gemini-3.6-flash):', {
-            message: geminiErr.message,
-            status: geminiErr.status || geminiErr.statusCode || 'N/A',
-            stack: geminiErr.stack
-        });
-        try {
-            const allowedList = ALL_ALLOWED_CATEGORIES.join(', ');
-            const chatCompletion = await groq.chat.completions.create({
-                messages: [
-                    ...(json ? [{
-                        role: 'system',
-                        content: `You are a strict JSON extractor for a Ukrainian financial bot. ALL category names MUST be in Ukrainian and chosen STRICTLY from this list: [${allowedList}]. NEVER use Alcohol/Tobacco/Vaping or English words. Output ONLY valid JSON.`
-                    }] : []),
-                    { role: 'user', content: prompt }
-                ],
-                model: 'openai/gpt-oss-120b',
-            });
-
-            rawText = chatCompletion.choices[0]?.message?.content || '';
-            providerName = 'Groq (GPT-OSS-120B)';
-        } catch (groqErr) {
-            throw new Error('ALL_AI_PROVIDERS_DOWN', { cause: groqErr });
+                const modelConfig = {
+                    model: GEMINI_EMERGENCY_MODEL,
+                    ...(generationConfig ? { generationConfig } : {})
+                };
+                const model = genAI.getGenerativeModel(modelConfig, { timeout: timeoutMs });
+                const result = await model.generateContent(prompt);
+                return {
+                    text: normalizeProviderResponse(result.response.text(), json),
+                    provider: 'Gemini (3.5 Flash-Lite)'
+                };
+            }
         }
-    }
-
-    let cleanedText = rawText.trim();
-
-    if (json) {
-        cleanedText = cleanedText
-            .replace(/```json/gi, '')
-            .replace(/```/g, '');
-
-        const firstBrace = cleanedText.indexOf('{');
-        const lastBrace = cleanedText.lastIndexOf('}');
-
-        if (firstBrace !== -1 && lastBrace !== -1) {
-            cleanedText = cleanedText.substring(firstBrace, lastBrace + 1);
-        }
-    }
-
-    return {
-        text: cleanedText,
-        provider: providerName
-    };
+    ]);
 }
 
 // ==========================================
 // 💬 ДІАЛОГОВИЙ ЗАПИТ З ІСТОРІЄЮ ПОВІДОМЛЕНЬ
 // ==========================================
 async function generateChatTextWithFallback(systemInstruction, history, userText) {
-    let rawText;
-    let providerName;
+    const groqMessages = [
+        { role: 'system', content: systemInstruction },
+        ...history.map((message) => ({
+            role: message.role === 'model' ? 'assistant' : message.role,
+            content: message.parts.map((part) => part.text || '').join('')
+        })),
+        { role: 'user', content: userText }
+    ];
 
-    try {
-        const model = genAI.getGenerativeModel({
-            model: 'gemini-3.6-flash',
-            systemInstruction
-        }, { timeout: GEMINI_INTERACTIVE_TIMEOUT_MS });
-        const chat = model.startChat({ history });
-        const result = await chat.sendMessage(userText);
-        rawText = result.response.text();
-        providerName = 'Gemini (3.6 Flash)';
-    } catch (geminiErr) {
-        console.error('🚨 [AI FALLBACK] Помилка виклику Gemini (gemini-3.6-flash):', {
-            message: geminiErr.message,
-            status: geminiErr.status || geminiErr.statusCode || 'N/A',
-            stack: geminiErr.stack
-        });
-        try {
-            const messages = [
-                { role: 'system', content: systemInstruction },
-                ...history.map((message) => ({
-                    role: message.role === 'model' ? 'assistant' : message.role,
-                    content: message.parts.map((part) => part.text || '').join('')
-                })),
-                { role: 'user', content: userText }
-            ];
-            const chatCompletion = await groq.chat.completions.create({
-                messages,
-                model: 'openai/gpt-oss-120b'
-            });
-
-            rawText = chatCompletion.choices[0]?.message?.content || '';
-            providerName = 'Groq (GPT-OSS-120B)';
-        } catch (groqErr) {
-            throw new Error('ALL_AI_PROVIDERS_DOWN', { cause: groqErr });
+    return runProviderCascade([
+        {
+            label: `Groq (${GROQ_MAIN_MODEL})`,
+            run: async () => {
+                const raw = await callGroqCompletion(GROQ_MAIN_MODEL, groqMessages, GEMINI_INTERACTIVE_TIMEOUT_MS);
+                return {
+                    text: normalizeProviderResponse(raw, false),
+                    provider: 'Groq (GPT-OSS-120B)'
+                };
+            }
+        },
+        {
+            label: `Groq (${GROQ_BACKUP_MODEL})`,
+            run: async () => {
+                const raw = await callGroqCompletion(GROQ_BACKUP_MODEL, groqMessages, GEMINI_INTERACTIVE_TIMEOUT_MS);
+                return {
+                    text: normalizeProviderResponse(raw, false),
+                    provider: 'Groq (Qwen 3.8 27B)'
+                };
+            }
+        },
+        {
+            label: `Gemini (${GEMINI_EMERGENCY_MODEL})`,
+            run: async () => {
+                const model = genAI.getGenerativeModel({
+                    model: GEMINI_EMERGENCY_MODEL,
+                    systemInstruction
+                }, { timeout: GEMINI_INTERACTIVE_TIMEOUT_MS });
+                const chat = model.startChat({ history });
+                const result = await chat.sendMessage(userText);
+                return {
+                    text: normalizeProviderResponse(result.response.text(), false),
+                    provider: 'Gemini (3.5 Flash-Lite)'
+                };
+            }
         }
-    }
-
-    return {
-        text: rawText,
-        provider: providerName
-    };
+    ]);
 }
 
 // ==========================================
