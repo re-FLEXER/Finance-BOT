@@ -347,6 +347,42 @@ async function runSerializableTransaction(operation, maxAttempts = 3) {
 }
 
 // ==========================================
+// 📲 НАДІЙНА ВІДПРАВКА ПОВІДОМЛЕНЬ TELEGRAM З RETRY
+// ==========================================
+/**
+ * Надсилає повідомлення в Telegram із повтором при тимчасових мережевих збоях (ETIMEDOUT / ECONNRESET / 429 / 5xx).
+ * @param {number|string} chatId — ідентифікатор чату.
+ * @param {string} text — текст повідомлення.
+ * @param {object} [extra={}] — додаткові параметри Telegraf (parse_mode, reply_markup тощо).
+ * @param {number} [maxAttempts=4] — максимальна кількість спроб.
+ * @returns {Promise<object>} Відправлене повідомлення Telegram.
+ */
+async function sendTelegramWithRetry(chatId, text, extra = {}, maxAttempts = 4) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await bot.telegram.sendMessage(chatId, text, extra);
+        } catch (err) {
+            const code = err?.code || err?.errno || err?.cause?.code || '';
+            const status = err?.response?.error_code || 0;
+            const isTransient = ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'EPIPE'].includes(code)
+                || err?.type === 'system'
+                || status === 429
+                || status >= 500
+                || /FetchError|timeout|network|socket hang up/i.test(err?.message || '');
+
+            if (!isTransient || attempt === maxAttempts) throw err;
+
+            const retryAfterSec = Number(err?.response?.parameters?.retry_after || 0);
+            const waitMs = retryAfterSec > 0
+                ? Math.min(retryAfterSec * 1000, 10000)
+                : attempt * 1500;
+            console.warn(`⏳ Telegram sendMessage спроба ${attempt}/${maxAttempts} не вдалась (${code || status || err.message}), повтор через ${waitMs}ms...`);
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+    }
+}
+
+// ==========================================
 // 🧾 ФОРМАТУВАННЯ ПРОГРЕСУ ТА БЕЗПЕЧНОЇ ВІДПОВІДІ ШІ
 // ==========================================
 /**
@@ -2210,7 +2246,7 @@ app.post('/monobank/:secret', async (req, res) => {
                             `${commission > 0 ? `💸 <b>Комісія банку:</b> <code>${commission.toFixed(2)}</code> грн\n` : ''}` +
                             `📝 <b>Опис:</b> <i>${cleanDescription}</i>`;
                 try {
-                    const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
+                    const sentMsg = await sendTelegramWithRetry(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
                         ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${savedTx.id}`)]])
                     });
@@ -2250,7 +2286,7 @@ app.post('/monobank/:secret', async (req, res) => {
                             `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>\n\n` +
                             `Обери, що це за кошти:`;
                 try {
-                    const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
+                    const sentMsg = await sendTelegramWithRetry(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
                         ...Markup.inlineKeyboard([
                             [Markup.button.callback('💰 Це дохід / ЗП', `self_tx_income_${savedTx.id}`)],
@@ -2302,7 +2338,7 @@ app.post('/monobank/:secret', async (req, res) => {
                             `📝 <b>Опис:</b> <i>${escapeHtml(description)}</i>${hintBlock}\n\n` +
                             `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
                 try {
-                    const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
+                    const sentMsg = await sendTelegramWithRetry(process.env.MY_CHAT_ID, msg, {
                         parse_mode: 'HTML',
                         ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${savedTx.id}`)]])
                     });
@@ -2377,7 +2413,7 @@ app.post('/monobank/:secret', async (req, res) => {
                             `📝 <b>Опис:</b> <i>${cleanDescription}</i>\n\n` +
                             `<i>↩️ Зроби Reply на це повідомлення для корекції чи спліту.</i>`;
 
-                const sentMsg = await bot.telegram.sendMessage(process.env.MY_CHAT_ID, msg, {
+                const sentMsg = await sendTelegramWithRetry(process.env.MY_CHAT_ID, msg, {
                     parse_mode: 'HTML',
                     ...Markup.inlineKeyboard([[Markup.button.callback('✏️ Виправити / Спліт', `fix_${enrichedTx.id}`)]])
                 });
@@ -2680,7 +2716,7 @@ cron.schedule('54 23 * * *', async () => {
         const data = await getDailyReportData();
         const reportMessage = formatDailyReportMessage(data);
 
-        await bot.telegram.sendMessage(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
+        await sendTelegramWithRetry(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
         await saveChatMessage(process.env.MY_CHAT_ID, 'model', reportMessage);
     } catch (error) {
         console.error('💥 Помилка відправки авто-звіту:', error);
@@ -2714,7 +2750,7 @@ ${cleanAiResponse(aiRes.text)}
 
 🤖 <i>Згенеровано за допомогою: ${aiRes.provider}</i>`;
 
-                await bot.telegram.sendMessage(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
+                await sendTelegramWithRetry(process.env.MY_CHAT_ID, reportMessage, { parse_mode: 'HTML' });
                 await saveChatMessage(process.env.MY_CHAT_ID, 'model', reportMessage);
 
                 await prisma.reportQueue.update({
